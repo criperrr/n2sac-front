@@ -1,7 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { PushNotifications } from '@capacitor/push-notifications';
-import { updateAccountFcmToken } from '../api/nsacClient';
+import { updateAccountFcmToken, upsertWebPushSubscription } from '../api/nsacClient';
+import { detectWebPushEnvironment, syncExistingWebPushIfGranted } from './webPushService';
 
 export type SocialPushKind =
   | 'chat_message'
@@ -14,6 +15,8 @@ export type AppPushKind =
   | SocialPushKind
   | 'grade_update'
   | 'class_announcement'
+  | 'dev_announcement'
+  | 'representative_vote'
   | 'room_chat'
   | 'room_offtopic';
 
@@ -168,6 +171,8 @@ let lastOpenDedupAt = 0;
 function channelForKind(kind?: string): string {
   switch (kind) {
     case 'class_announcement':
+    case 'dev_announcement':
+    case 'representative_vote':
       return 'n2sac-announcements-v1';
     case 'room_chat':
       return 'n2sac-room-chat-v1';
@@ -287,15 +292,25 @@ function parseAppDetail(
   const kind = typeof data?.kind === 'string' ? data.kind : undefined;
   const classCode = typeof data?.class_code === 'string' ? data.class_code : undefined;
 
-  if (kind === 'class_announcement') {
+  if (kind === 'class_announcement' || kind === 'dev_announcement') {
     const rawAnn = data?.announcement_id;
     const annId = Number.parseInt(String(rawAnn ?? ''), 10);
     return {
-      kind: 'class_announcement',
-      title: resolvedTitle || 'Anúncio da Turma',
+      kind,
+      title: resolvedTitle || (kind === 'dev_announcement' ? 'n²sac Dev' : 'Anúncio da Turma'),
       body: resolvedBody,
       classCode,
       announcementId: Number.isFinite(annId) && annId > 0 ? annId : null,
+      messageId,
+    };
+  }
+
+  if (kind === 'representative_vote') {
+    return {
+      kind: 'representative_vote',
+      title: resolvedTitle || 'Novo voto para representante',
+      body: resolvedBody,
+      classCode,
       messageId,
     };
   }
@@ -519,6 +534,48 @@ function ensureListeners() {
         emitPushOpen(detail);
       }
     });
+
+    // Listen for Web Push events forwarded by `public/sw.js` (Safari, Chrome, Firefox, Edge).
+    if ('serviceWorker' in navigator && !Capacitor.isNativePlatform()) {
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        const msg = event.data as Record<string, unknown> | undefined;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'N2SAC_PUSH_OPEN' && msg.payload && typeof msg.payload === 'object') {
+          const payload = msg.payload as Record<string, unknown>;
+          emitPushOpen(
+            payload,
+            typeof payload.title === 'string' ? payload.title : undefined,
+            typeof payload.body === 'string' ? payload.body : undefined
+          );
+        } else if (msg.type === 'N2SAC_PUSH_RECEIVED' && msg.payload && typeof msg.payload === 'object') {
+          const payload = msg.payload as Record<string, unknown>;
+          const title = typeof msg.title === 'string' ? msg.title : undefined;
+          const body = typeof msg.body === 'string' ? msg.body : undefined;
+          const social = parseSocialDetail(payload, title, body);
+          const appDetail = parseAppDetail(payload, title, body);
+          if (social) {
+            window.dispatchEvent(new CustomEvent<SocialPushEventDetail>('n2sac:social-push', { detail: social }));
+          }
+          if (appDetail) {
+            window.dispatchEvent(new CustomEvent<AppPushEventDetail>('n2sac:app-push', { detail: appDetail }));
+          }
+        } else if (msg.type === 'N2SAC_PUSH_SUBSCRIPTION_CHANGED' && latestAuthToken) {
+          const sub = msg.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | undefined;
+          if (sub?.endpoint && sub.keys?.p256dh && sub.keys?.auth) {
+            const env = detectWebPushEnvironment();
+            void upsertWebPushSubscription(latestAuthToken, {
+              endpoint: sub.endpoint,
+              keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+              device_label: env.deviceLabel,
+              browser_family: env.browserFamily,
+              is_mobile: env.isMobile,
+              is_standalone: env.isStandalone,
+              supports_declarative: env.supportsDeclarative,
+            }).catch(() => {});
+          }
+        }
+      });
+    }
   }
 
   if (!Capacitor.isNativePlatform()) return;
@@ -611,15 +668,54 @@ function ensureListeners() {
   });
 }
 
+function checkUrlPushOpenIntent(): void {
+  if (typeof window === 'undefined' || Capacitor.isNativePlatform()) return;
+  try {
+    const url = new URL(window.location.href);
+    const kind = url.searchParams.get('push_open');
+    if (!kind || kind === 'test') {
+      if (kind === 'test') {
+        url.searchParams.delete('push_open');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+      return;
+    }
+    const payload: Record<string, unknown> = { kind };
+    const subject = url.searchParams.get('subject');
+    const bimester = url.searchParams.get('bimester');
+    const announcementId = url.searchParams.get('announcement_id');
+    const actorId = url.searchParams.get('actor_id');
+    const channel = url.searchParams.get('channel');
+    if (subject) payload.primary_subject = subject;
+    if (bimester) payload.primary_bimester = bimester;
+    if (announcementId) payload.announcement_id = announcementId;
+    if (actorId) payload.actor_id = actorId;
+    if (channel) payload.channel_kind = channel;
+
+    for (const k of ['push_open', 'subject', 'bimester', 'announcement_id', 'actor_id', 'channel']) {
+      url.searchParams.delete(k);
+    }
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    emitPushOpen(payload);
+  } catch {
+    // ignore malformed URL
+  }
+}
+
 /**
  * Initializes Android notification channels, binds foreground/tap listeners, drains any
- * cold-start notification intent, and silently refreshes the FCM token on boot.
+ * cold-start notification intent, and silently refreshes the FCM or Web Push registration on boot.
  */
 export async function initializePushNotifications(authToken: string): Promise<void> {
   latestAuthToken = authToken;
   ensureListeners();
   checkNativePendingPushIntent();
-  if (!Capacitor.isNativePlatform()) return;
+  checkUrlPushOpenIntent();
+
+  if (!Capacitor.isNativePlatform()) {
+    void syncExistingWebPushIfGranted(authToken);
+    return;
+  }
 
   await ensureNotificationChannels();
 

@@ -2062,3 +2062,225 @@ html.nsac-ime-open .nsac-overlay-page-content {
   animation: none;
   will-change: auto;
 }
+
+
+/* ============================================================================
+ * Compact Scroll Strips, Animated Collapse/Expand, & Dev Channel M3 Expressive
+ * ============================================================================ */
+
+.nsac-scroll-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.nsac-scroll-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.nsac-collapse,
+.dev-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--m3-spring-default-spatial-duration, 380ms)
+      var(--m3-spring-default-spatial, cubic-bezier(0.05, 0.7, 0.1, 1)),
+    opacity 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+.nsac-collapse.is-open,
+.dev-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.nsac-collapse > .nsac-collapse-inner,
+.dev-collapse > .dev-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.nsac-chevron-spin {
+  transition: transform 280ms var(--m3-spring-fast-spatial, cubic-bezier(0.2, 0.9, 0.25, 1));
+}
+.nsac-chevron-spin.is-open {
+  transform: rotate(180deg);
+}
+
+@keyframes devListItemIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.dev-list-item-in {
+  animation: devListItemIn 260ms var(--m3-spring-fast-spatial, cubic-bezier(0.2, 0.9, 0.25, 1)) both;
+}
+
+@keyframes devNovoPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--m3-primary, #10b981) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--m3-primary, #10b981) 0%, transparent);
+  }
+}
+.dev-novo-badge {
+  animation: devNovoPulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes devPostFlash {
+  0%, 100% {
+    box-shadow: 0 0 0 0 transparent;
+    transform: scale(1);
+  }
+  18% {
+    box-shadow: 0 0 0 3px var(--m3-primary, #10b981);
+    transform: scale(1.01);
+  }
+  55% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--m3-primary, #10b981) 45%, transparent);
+    transform: scale(1);
+  }
+}
+.dev-post-flash {
+  animation: devPostFlash 1.4s var(--m3-spring-slow-effects, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+
+@keyframes devReactionBounce {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.22); }
+  100% { transform: scale(1); }
+}
+.dev-reaction-bounce {
+  animation: devReactionBounce 320ms var(--m3-spring-fast-spatial, cubic-bezier(0.2, 0.9, 0.25, 1));
+}
+
+.dev-poll-fill {
+  transform-origin: left center;
+  transition:
+    transform 520ms var(--m3-spring-default-spatial, cubic-bezier(0.05, 0.7, 0.1, 1)),
+    background-color 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.dev-search-pill {
+  transition:
+    border-color 180ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 220ms cubic-bezier(0.2, 0, 0, 1),
+    background-color 180ms ease;
+}
+.dev-search-pill:focus-within {
+  border-color: var(--m3-primary, #10b981) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--m3-primary, #10b981) 16%, transparent);
+}
+
+.dev-pill-press {
+  transition:
+    transform 180ms var(--m3-spring-fast-spatial, cubic-bezier(0.2, 0.9, 0.25, 1)),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease;
+}
+.dev-pill-press:active {
+  transform: scale(0.94);
+}
+
+.dev-pinned-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.dev-pinned-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.12) 48%,
+    transparent 76%
+  );
+  transform: translateX(-120%);
+  animation: nsacTenShimmer 950ms ease-out 120ms 1 both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-dev-channel] *,
+  [data-dev-channel] *::after,
+  .nsac-collapse,
+  .dev-collapse,
+  .nsac-chevron-spin {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+html.n2sac-low-end .dev-novo-badge,
+html.n2sac-low-end .dev-pinned-shimmer::after {
+  animation: none !important;
+}
+
+/* Circular View Transition Theme Expansion (matches /inicio radial reveal) */
+html.nsac-theme-ripple::view-transition {
+  pointer-events: none;
+}
+html.nsac-theme-ripple::view-transition-old(root),
+html.nsac-theme-ripple::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  pointer-events: none;
+}
+html.nsac-theme-ripple::view-transition-old(root) {
+  z-index: 1;
+}
+html.nsac-theme-ripple::view-transition-new(root) {
+  z-index: 9999;
+  clip-path: circle(0px at var(--vt-x, 50%) var(--vt-y, 50%));
+}
+
+/* AOSP Settings Deep-Link Highlight Animation (Android SettingsPreferenceFragment pulse) */
+@keyframes nsacAospHighlightPulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--m3-primary, #7C4DFF) 0%, transparent);
+    outline: 2px solid transparent;
+  }
+  18% {
+    box-shadow:
+      0 0 0 6px color-mix(in srgb, var(--m3-primary, #7C4DFF) 28%, transparent),
+      0 0 24px color-mix(in srgb, var(--m3-primary, #7C4DFF) 24%, transparent);
+    outline: 2px solid var(--m3-primary, #7C4DFF);
+  }
+  42% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--m3-primary, #7C4DFF) 14%, transparent);
+    outline: 2px solid color-mix(in srgb, var(--m3-primary, #7C4DFF) 45%, transparent);
+  }
+  64% {
+    box-shadow:
+      0 0 0 6px color-mix(in srgb, var(--m3-primary, #7C4DFF) 28%, transparent),
+      0 0 24px color-mix(in srgb, var(--m3-primary, #7C4DFF) 24%, transparent);
+    outline: 2px solid var(--m3-primary, #7C4DFF);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--m3-primary, #7C4DFF) 0%, transparent);
+    outline: 2px solid transparent;
+  }
+}
+
+.nsac-aosp-highlight {
+  animation: nsacAospHighlightPulse 1.9s cubic-bezier(0.2, 0, 0, 1) forwards;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nsac-aosp-highlight {
+    animation: none;
+    outline: 2px solid var(--m3-primary, #7C4DFF);
+    outline-offset: 2px;
+  }
+}

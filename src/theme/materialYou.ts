@@ -1,17 +1,72 @@
 import {
   argbFromHex,
+  argbFromRgb,
   hexFromArgb,
   Hct,
+  DislikeAnalyzer,
+  QuantizerCelebi,
+  SchemeContent,
+  SchemeExpressive,
+  SchemeFidelity,
+  SchemeFruitSalad,
+  SchemeMonochrome,
+  SchemeNeutral,
+  SchemeRainbow,
   SchemeTonalSpot,
   SchemeVibrant,
+  Score,
+  TemperatureCache,
   Blend,
+  sanitizeDegreesDouble,
 } from '@material/material-color-utilities';
 
 export type DesignSystemMode = 'default' | 'material-you';
 export type ThemeMode = 'system' | 'adaptive' | 'dark' | 'light' | 'amoled';
-export type PaletteStyle = 'editorial' | 'tonalSpot' | 'expressive' | 'vibrant';
+export type PaletteStyle =
+  | 'editorial'
+  | 'tonalSpot'
+  | 'expressive'
+  | 'vibrant'
+  | 'fidelity'
+  | 'fruitSalad'
+  | 'rainbow'
+  | 'content'
+  | 'neutral'
+  | 'monochrome';
+export type MonetSchemeStyle = Exclude<PaletteStyle, 'editorial'>;
 export type IconShapeVariant = 'squircle' | 'cookie6' | 'clover' | 'pill' | 'pentagon' | 'random';
 export type AvatarShapeVariant = 'circle' | 'squircle' | 'rounded' | 'square';
+
+export const CUSTOM_MONET_PRESET_ID = 'custom-monet';
+
+export interface MonetAdvancedParams {
+  /** Multiplier for HCT seed chroma (0.4 .. 1.6, default 1.0). */
+  chromaScale?: number;
+  /** Hue rotation in HCT degrees (-60 .. +60, default 0). */
+  hueShift?: number;
+  /** Tonal brightness shift (-12 .. +12, default 0). */
+  toneShift?: number;
+  /** Whether approval/warning grade colors harmonize toward the Monet seed (default true). */
+  harmonizeGrades?: boolean;
+}
+
+export interface MonetSchemeOption {
+  id: MonetSchemeStyle;
+  label: string;
+  shortDesc: string;
+}
+
+export const MONET_SCHEME_OPTIONS: MonetSchemeOption[] = [
+  { id: 'expressive', label: 'Expressivo', shortDesc: 'Tríades ousadas e vibrantes' },
+  { id: 'tonalSpot', label: 'Equilibrado', shortDesc: 'Padrão Android Monet suave' },
+  { id: 'vibrant', label: 'Vibrante', shortDesc: 'Saturação máxima nos destaques' },
+  { id: 'fidelity', label: 'Fidelidade', shortDesc: 'Preserva exatamente a sua cor' },
+  { id: 'fruitSalad', label: 'Salada de Frutas', shortDesc: 'Matizes divertidos e contrastados' },
+  { id: 'rainbow', label: 'Arco-Íris', shortDesc: 'Fundos neutros com acentos vivos' },
+  { id: 'content', label: 'Conteúdo', shortDesc: 'Inspirado em capas e fotos reais' },
+  { id: 'neutral', label: 'Neutro', shortDesc: 'Baixa saturação, elegante e calmo' },
+  { id: 'monochrome', label: 'Monocromático', shortDesc: 'Escala pura em tons de cinza' },
+];
 
 export function resolveAvatarRadius(shape: AvatarShapeVariant | undefined, size: number): string {
   switch (shape) {
@@ -58,12 +113,12 @@ export interface AperturePalettePreset {
 export const APERTURE_PALETTE_PRESETS: AperturePalettePreset[] = [
   {
     id: EDITORIAL_PRESET_ID,
-    label: 'Padrão (Grafite & Marfim)',
+    label: 'Padrão',
     courseTag: 'Editorial',
     seedHex: EDITORIAL_SEED_HEX,
     primaryPreview: '#10A37F',
-    secondaryPreview: '#0D0D0D',
-    tertiaryPreview: '#F5F5F5',
+    secondaryPreview: '#0E2E26',
+    tertiaryPreview: '#D1F4E8',
     isEditorial: true,
   },
   {
@@ -71,60 +126,60 @@ export const APERTURE_PALETTE_PRESETS: AperturePalettePreset[] = [
     label: 'Azul Informática',
     courseTag: 'INI / INF',
     seedHex: '#3B82F6',
-    primaryPreview: '#A9C7FF',
-    secondaryPreview: '#B7D9FF',
-    tertiaryPreview: '#BFC1FF',
+    primaryPreview: '#3B82F6',
+    secondaryPreview: '#60A5FA',
+    tertiaryPreview: '#93C5FD',
   },
   {
     id: 'cti-eletronica',
     label: 'Âmbar Eletrônica',
     courseTag: 'ELI / ELE',
     seedHex: '#F59E0B',
-    primaryPreview: '#FFB86B',
-    secondaryPreview: '#FFD0A0',
-    tertiaryPreview: '#FFC875',
+    primaryPreview: '#F59E0B',
+    secondaryPreview: '#FBBF24',
+    tertiaryPreview: '#FDE68A',
   },
   {
     id: 'cti-mecanica',
-    label: 'Esmeralda Mecânica',
+    label: 'Verde Mecânica',
     courseTag: 'MEI / MEC',
-    seedHex: '#10B981',
-    primaryPreview: '#7DDA9A',
-    secondaryPreview: '#A4DDB5',
-    tertiaryPreview: '#B9D98B',
+    seedHex: '#22C55E',
+    primaryPreview: '#22C55E',
+    secondaryPreview: '#4ADE80',
+    tertiaryPreview: '#86EFAC',
   },
   {
     id: 'aperture-purple',
-    label: 'Violeta Clássico',
-    courseTag: 'Dinâmico',
+    label: 'Violeta',
+    courseTag: 'Clássico',
     seedHex: '#7C4DFF',
-    primaryPreview: '#D0BCFF',
-    secondaryPreview: '#CCC2DC',
-    tertiaryPreview: '#EFB8C8',
+    primaryPreview: '#7C4DFF',
+    secondaryPreview: '#A78BFA',
+    tertiaryPreview: '#DDD6FE',
   },
   {
     id: 'ocean-teal',
     label: 'Ciano Oceano',
     seedHex: '#06B6D4',
-    primaryPreview: '#7CD8D2',
-    secondaryPreview: '#A4DCD7',
-    tertiaryPreview: '#B8D6A5',
+    primaryPreview: '#06B6D4',
+    secondaryPreview: '#22D3EE',
+    tertiaryPreview: '#A5F3FC',
   },
   {
     id: 'cinema-red',
-    label: 'Coral Intenso',
+    label: 'Coral',
     seedHex: '#EF4444',
-    primaryPreview: '#FFB4AB',
-    secondaryPreview: '#FFC9C3',
-    tertiaryPreview: '#FFC17D',
+    primaryPreview: '#EF4444',
+    secondaryPreview: '#F87171',
+    tertiaryPreview: '#FCA5A5',
   },
   {
     id: 'neon-pink',
-    label: 'Rosa Suave',
+    label: 'Rosa',
     seedHex: '#EC4899',
-    primaryPreview: '#FFB0D0',
-    secondaryPreview: '#FFC5D9',
-    tertiaryPreview: '#D6BCFF',
+    primaryPreview: '#EC4899',
+    secondaryPreview: '#F472B6',
+    tertiaryPreview: '#FBCFE8',
   },
 ];
 
@@ -207,6 +262,14 @@ export function normalizeHexColor(raw?: string | null): string | null {
     return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
   }
   return null;
+}
+
+/** Appends a 2-digit hex alpha channel (`0..1`) to a 6-digit `#RRGGBB` color for translucent glass borders. */
+export function hexWithAlpha(hex: string, alpha: number): string {
+  const clean = normalizeHexColor(hex);
+  if (!clean) return hex;
+  const byte = Math.max(0, Math.min(255, Math.round(alpha * 255)));
+  return `${clean}${byte.toString(16).padStart(2, '0').toUpperCase()}`;
 }
 
 /**
@@ -372,8 +435,8 @@ export function generateEditorialColorTokens(
       surfaceContainer: isAmoled ? '#000000' : '#171717',
       surfaceContainerHigh: isAmoled ? '#030303' : '#1E1E1E',
       surfaceContainerHighest: isAmoled ? '#0D0D0D' : '#262626',
-      outline: '#6E6E6E',
-      outlineVariant: highContrast ? '#3C3C3C' : isAmoled ? '#1A1A1A' : '#262626',
+      outline: highContrast ? '#FFFFFF47' : '#FFFFFF33',
+      outlineVariant: highContrast ? '#FFFFFF2E' : isAmoled ? '#FFFFFF1F' : '#FFFFFF1A',
       gradeSuccess: darkPrimary,
       onGradeSuccess: '#FFFFFF',
       gradeSuccessContainer: darkPrimaryContainer,
@@ -418,8 +481,8 @@ export function generateEditorialColorTokens(
     surfaceContainer: '#F5F5F5',
     surfaceContainerHigh: '#FFFFFF',
     surfaceContainerHighest: '#ECECEC',
-    outline: '#9B9B9B',
-    outlineVariant: highContrast ? '#C4C4C4' : '#E5E5E5',
+    outline: highContrast ? '#0D0D0D4D' : '#0D0D0D36',
+    outlineVariant: highContrast ? '#0D0D0D2B' : '#0D0D0D1A',
     gradeSuccess: lightAccent,
     onGradeSuccess: '#FFFFFF',
     gradeSuccessContainer: lightPrimaryContainer,
@@ -438,7 +501,8 @@ export function generateM3ColorTokens(
   isDark: boolean,
   isAmoled: boolean,
   contrastLevel: number = 0,
-  style: PaletteStyle = 'editorial'
+  style: PaletteStyle = 'editorial',
+  advanced?: MonetAdvancedParams
 ): M3ColorTokens {
   if (style === 'editorial') {
     return generateEditorialColorTokens(isDark, isAmoled, contrastLevel, seedHex);
@@ -451,13 +515,46 @@ export function generateM3ColorTokens(
     seedArgb = argbFromHex('#7C4DFF');
   }
 
-  const sourceHct = Hct.fromInt(seedArgb);
+  const rawHct = Hct.fromInt(seedArgb);
+  const chromaScale = Math.max(0.4, Math.min(1.6, advanced?.chromaScale ?? 1));
+  const hueShift = Math.max(-60, Math.min(60, advanced?.hueShift ?? 0));
+  const toneShift = Math.max(-12, Math.min(12, advanced?.toneShift ?? 0));
+  const harmonizeGrades = advanced?.harmonizeGrades ?? true;
+
+  const sourceHct =
+    chromaScale !== 1 || hueShift !== 0
+      ? Hct.from(
+          sanitizeDegreesDouble(rawHct.hue + hueShift),
+          Math.max(4, Math.min(120, rawHct.chroma * chromaScale)),
+          rawHct.tone
+        )
+      : rawHct;
+  const effectiveSeedArgb = sourceHct.toInt();
   const clampedContrast = Math.max(-1, Math.min(1, contrastLevel));
 
-  const scheme =
-    style === 'vibrant'
-      ? new SchemeVibrant(sourceHct, isDark, clampedContrast)
-      : new SchemeTonalSpot(sourceHct, isDark, clampedContrast);
+  const scheme = (() => {
+    switch (style) {
+      case 'vibrant':
+        return new SchemeVibrant(sourceHct, isDark, clampedContrast);
+      case 'expressive':
+        return new SchemeExpressive(sourceHct, isDark, clampedContrast);
+      case 'fidelity':
+        return new SchemeFidelity(sourceHct, isDark, clampedContrast);
+      case 'fruitSalad':
+        return new SchemeFruitSalad(sourceHct, isDark, clampedContrast);
+      case 'rainbow':
+        return new SchemeRainbow(sourceHct, isDark, clampedContrast);
+      case 'content':
+        return new SchemeContent(sourceHct, isDark, clampedContrast);
+      case 'neutral':
+        return new SchemeNeutral(sourceHct, isDark, clampedContrast);
+      case 'monochrome':
+        return new SchemeMonochrome(sourceHct, isDark, clampedContrast);
+      case 'tonalSpot':
+      default:
+        return new SchemeTonalSpot(sourceHct, isDark, clampedContrast);
+    }
+  })();
 
   const p = scheme.primaryPalette;
   const s = scheme.secondaryPalette;
@@ -468,11 +565,25 @@ export function generateM3ColorTokens(
 
   const rawGreenArgb = argbFromHex('#22C55E');
   const rawAmberArgb = argbFromHex('#F59E0B');
-  const harmonizedGreen = Hct.fromInt(Blend.harmonize(rawGreenArgb, seedArgb));
-  const harmonizedAmber = Hct.fromInt(Blend.harmonize(rawAmberArgb, seedArgb));
+  const harmonizedGreen = Hct.fromInt(
+    harmonizeGrades ? Blend.harmonize(rawGreenArgb, effectiveSeedArgb) : rawGreenArgb
+  );
+  const harmonizedAmber = Hct.fromInt(
+    harmonizeGrades ? Blend.harmonize(rawAmberArgb, effectiveSeedArgb) : rawAmberArgb
+  );
 
-  const tone = (palette: { tone: (t: number) => number }, value: number) =>
-    hexFromArgb(palette.tone(Math.max(0, Math.min(100, Math.round(value)))));
+  const tone = (
+    palette: { hue: number; chroma: number; tone: (t: number) => number },
+    value: number,
+    scaleChroma = true
+  ) => {
+    const tVal = Math.max(0, Math.min(100, Math.round(value + toneShift)));
+    if (scaleChroma && chromaScale !== 1) {
+      const cVal = Math.max(0, Math.min(120, palette.chroma * chromaScale));
+      return hexFromArgb(Hct.from(palette.hue, cVal, tVal).toInt());
+    }
+    return hexFromArgb(palette.tone(tVal));
+  };
 
   const hctTone = (hct: Hct, targetTone: number) =>
     hexFromArgb(Hct.from(hct.hue, Math.max(28, hct.chroma), targetTone).toInt());
@@ -511,8 +622,8 @@ export function generateM3ColorTokens(
       surfaceContainer: isAmoled ? '#000000' : tone(n, 12),
       surfaceContainerHigh: isAmoled ? '#030303' : tone(n, 17),
       surfaceContainerHighest: isAmoled ? '#0D0D0D' : tone(n, 22),
-      outline: tone(nv, 60),
-      outlineVariant: isAmoled ? '#1C1C1C' : tone(nv, 30),
+      outline: hexWithAlpha(tone(n, 92), isAmoled ? 0.30 : 0.28),
+      outlineVariant: hexWithAlpha(tone(n, 92), isAmoled ? 0.16 : 0.14),
       gradeSuccess: hctTone(harmonizedGreen, 82),
       onGradeSuccess: hctTone(harmonizedGreen, 18),
       gradeSuccessContainer: hctTone(harmonizedGreen, 26),
@@ -557,8 +668,8 @@ export function generateM3ColorTokens(
     surfaceContainer: tone(n, 94),
     surfaceContainerHigh: tone(n, 92),
     surfaceContainerHighest: tone(n, 90),
-    outline: tone(nv, 50),
-    outlineVariant: tone(nv, 82),
+    outline: hexWithAlpha(tone(n, 18), 0.28),
+    outlineVariant: hexWithAlpha(tone(n, 18), 0.13),
     gradeSuccess: hctTone(harmonizedGreen, 34),
     onGradeSuccess: '#FFFFFF',
     gradeSuccessContainer: hctTone(harmonizedGreen, 90),
@@ -600,5 +711,201 @@ export function harmonizeRoleBadgeColors(
     bg: hexFromArgb(Hct.from(hct.hue, chroma, 91).toInt()),
     fg: hexFromArgb(Hct.from(hct.hue, Math.max(40, chroma), 22).toInt()),
     border: hexFromArgb(Hct.from(hct.hue, chroma, 76).toInt()),
+  };
+}
+
+export interface MonetImageExtraction {
+  seeds: string[];
+  primarySeed: string;
+  previewUrl: string;
+}
+
+/**
+ * 100% local AOSP Monet wallpaper color extractor:
+ * Downsamples any local image onto a 128x128 offscreen canvas and runs
+ * `QuantizerCelebi` + `Score.score` from `@material/material-color-utilities`.
+ */
+export async function extractMonetSeedsFromImageFile(file: File): Promise<MonetImageExtraction> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Não foi possível ler essa imagem.'));
+      el.src = objectUrl;
+    });
+
+    // 1) Quantize on a compact 128x128 canvas (fast even on low-end Android phones)
+    const sampleSize = 128;
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = sampleSize;
+    sampleCanvas.height = sampleSize;
+    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    if (!sampleCtx) throw new Error('Canvas indisponível neste navegador.');
+    sampleCtx.drawImage(img, 0, 0, sampleSize, sampleSize);
+    const { data } = sampleCtx.getImageData(0, 0, sampleSize, sampleSize);
+
+    const pixels: number[] = [];
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3] ?? 255;
+      if (a < 128) continue;
+      pixels.push(argbFromRgb(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0));
+    }
+
+    const quantized = QuantizerCelebi.quantize(pixels, 128);
+    const fallbackArgb = argbFromHex('#7C4DFF');
+    const ranked = Score.score(quantized, {
+      desired: 6,
+      fallbackColorARGB: fallbackArgb,
+      filter: true,
+    });
+
+    const uniqueSeeds: string[] = [];
+    for (const argb of ranked) {
+      const fixed = DislikeAnalyzer.fixIfDisliked(Hct.fromInt(argb)).toInt();
+      const hex = hexFromArgb(fixed).toUpperCase();
+      if (!uniqueSeeds.includes(hex)) uniqueSeeds.push(hex);
+    }
+
+    // Pad with harmonious neighbors if the image is nearly monochrome
+    if (uniqueSeeds.length < 4) {
+      const baseHct = Hct.fromInt(argbFromHex(uniqueSeeds[0] ?? '#7C4DFF'));
+      const temp = new TemperatureCache(baseHct);
+      for (const neighbor of [...temp.analogous(4, 6), temp.complement]) {
+        const hex = hexFromArgb(DislikeAnalyzer.fixIfDisliked(neighbor).toInt()).toUpperCase();
+        if (!uniqueSeeds.includes(hex)) uniqueSeeds.push(hex);
+        if (uniqueSeeds.length >= 6) break;
+      }
+    }
+
+    // 2) Lightweight display thumbnail (max 720px) kept only in memory
+    const maxDim = 720;
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+    thumbCanvas.height = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+    const thumbCtx = thumbCanvas.getContext('2d');
+    let previewUrl = '';
+    if (thumbCtx) {
+      thumbCtx.drawImage(img, 0, 0, thumbCanvas.width, thumbCanvas.height);
+      previewUrl = thumbCanvas.toDataURL('image/jpeg', 0.84);
+    }
+
+    const primarySeed = uniqueSeeds[0] ?? '#7C4DFF';
+    return {
+      seeds: uniqueSeeds.slice(0, 6),
+      primarySeed,
+      previewUrl,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export interface MonetRandomVariation {
+  seedHex: string;
+  paletteStyle: MonetSchemeStyle;
+  harmonyLabel: string;
+}
+
+const HARMONY_STRATEGIES: {
+  name: string;
+  style: MonetSchemeStyle;
+  pick: (base: Hct, temp: TemperatureCache, jitter: number) => Hct;
+}[] = [
+  {
+    name: 'Análoga Quente',
+    style: 'expressive',
+    pick: (base, temp, jitter) => {
+      const list = temp.analogous(5, 8);
+      const chosen = list[Math.min(list.length - 1, 3)] ?? base;
+      return Hct.from(sanitizeDegreesDouble(chosen.hue + jitter * 8), Math.max(46, chosen.chroma), 52);
+    },
+  },
+  {
+    name: 'Tríade Vibrante',
+    style: 'vibrant',
+    pick: (base, _temp, jitter) =>
+      Hct.from(sanitizeDegreesDouble(base.hue + 115 + jitter * 14), Math.max(54, base.chroma), 50),
+  },
+  {
+    name: 'Complementar Suave',
+    style: 'tonalSpot',
+    pick: (_base, temp, jitter) => {
+      const comp = temp.complement;
+      return Hct.from(sanitizeDegreesDouble(comp.hue + jitter * 12), Math.max(44, comp.chroma), 50);
+    },
+  },
+  {
+    name: 'Salada de Frutas',
+    style: 'fruitSalad',
+    pick: (base, _temp, jitter) =>
+      Hct.from(sanitizeDegreesDouble(base.hue + 48 + jitter * 18), Math.max(52, base.chroma), 54),
+  },
+  {
+    name: 'Split-Complementar',
+    style: 'rainbow',
+    pick: (base, _temp, jitter) =>
+      Hct.from(sanitizeDegreesDouble(base.hue + 150 + jitter * 14), Math.max(48, base.chroma), 50),
+  },
+  {
+    name: 'Fidelidade Pura',
+    style: 'fidelity',
+    pick: (base, _temp, jitter) =>
+      Hct.from(sanitizeDegreesDouble(base.hue + jitter * 16), Math.max(48, Math.min(82, base.chroma + 10)), 50),
+  },
+];
+
+/**
+ * Generates a fresh, guaranteed-harmonious Material You variation derived from `baseSeedHex`
+ * using HCT TemperatureCache + DislikeAnalyzer + cycling AOSP Monet schemes.
+ */
+export function generateRandomMonetVariation(
+  baseSeedHex: string,
+  currentStyle: PaletteStyle,
+  iteration: number
+): MonetRandomVariation {
+  const safeHex = normalizeHexColor(baseSeedHex) ?? '#7C4DFF';
+  const baseHct = Hct.fromInt(argbFromHex(safeHex));
+  const temp = new TemperatureCache(baseHct);
+  const jitter = (Math.random() - 0.5) * 2; // -1..+1
+
+  // Pick a strategy different from the current style so every tap feels fresh
+  const offset = (iteration + Math.floor(Math.random() * (HARMONY_STRATEGIES.length - 1)) + 1) % HARMONY_STRATEGIES.length;
+  let strat = HARMONY_STRATEGIES[offset] ?? HARMONY_STRATEGIES[0]!;
+  if (strat.style === currentStyle) {
+    strat = HARMONY_STRATEGIES[(offset + 1) % HARMONY_STRATEGIES.length]!;
+  }
+
+  const candidate = DislikeAnalyzer.fixIfDisliked(strat.pick(baseHct, temp, jitter));
+  const styleMeta = MONET_SCHEME_OPTIONS.find((s) => s.id === strat.style);
+  return {
+    seedHex: hexFromArgb(candidate.toInt()).toUpperCase(),
+    paletteStyle: strat.style,
+    harmonyLabel: `${strat.name} • ${styleMeta?.label ?? strat.style}`,
+  };
+}
+
+/** Generates a completely random, pleasant HCT seed color (independent of previous color). */
+export function generateCompletelyRandomMonetSeed(): string {
+  const hue = Math.random() * 360;
+  const chroma = 46 + Math.random() * 44;
+  const toneVal = 46 + Math.random() * 14;
+  const candidate = DislikeAnalyzer.fixIfDisliked(Hct.from(hue, chroma, toneVal));
+  return hexFromArgb(candidate.toInt()).toUpperCase();
+}
+
+/** Computes the 3 preview swatch colors (primary / secondary / tertiary) for any Monet seed & scheme. */
+export function previewSwatchForSeed(
+  seedHex: string,
+  style: MonetSchemeStyle,
+  isDark: boolean,
+  advanced?: MonetAdvancedParams
+): { primary: string; secondary: string; tertiary: string } {
+  const tokens = generateM3ColorTokens(seedHex, isDark, false, 0, style, advanced);
+  return {
+    primary: tokens.primary,
+    secondary: tokens.secondary,
+    tertiary: tokens.tertiary,
   };
 }

@@ -21,6 +21,37 @@ import {
 const STORAGE_KEY = 'nsac_design_system_theme_v4';
 const CUSTOMIZED_THEME_KEY = 'nsac_user_customized_theme_v1';
 
+// O(1) cache of off-thread precomputed M3 tokens from monetWorker so applying a theme
+// never runs heavy HCT math synchronously on the main thread.
+let precomputedCache: { key: string; tokens: M3ColorTokens } | null = null;
+
+export function buildM3TokenCacheKey(
+  seedHex: string,
+  isDark: boolean,
+  isAmoled: boolean,
+  contrastLevel: number,
+  style: PaletteStyle,
+  chromaScale: number,
+  hueShift: number,
+  toneShift: number,
+  harmonizeGrades: boolean
+): string {
+  return `${seedHex}|${isDark ? 1 : 0}|${isAmoled ? 1 : 0}|${contrastLevel}|${style}|${chromaScale}|${hueShift}|${toneShift}|${harmonizeGrades ? 1 : 0}`;
+}
+
+export function applyM3TokensToRoot(tokens: M3ColorTokens): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  Object.entries(tokens).forEach(([key, val]) => {
+    const kebab = key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+    root.style.setProperty(`--m3-${kebab}`, val);
+  });
+}
+
+export function primePrecomputedM3Tokens(key: string, tokens: M3ColorTokens): void {
+  precomputedCache = { key, tokens };
+}
+
 function resolveLauncherThemeKey(
   settings: AdaptiveThemeSettings,
   effectiveSeedHex: string,
@@ -82,6 +113,10 @@ export interface AdaptiveThemeSettings {
   autoCourseSeed: boolean;
   paletteStyle: PaletteStyle;
   contrastLevel: number;
+  monetChromaScale: number;
+  monetHueShift: number;
+  monetToneShift: number;
+  monetHarmonizeGrades: boolean;
   iconShape: IconShapeVariant;
   avatarShape: AvatarShapeVariant;
   thresholdIndex: number;
@@ -103,6 +138,10 @@ export const DEFAULT_THEME_SETTINGS: AdaptiveThemeSettings = {
   autoCourseSeed: false,
   paletteStyle: 'editorial',
   contrastLevel: 0,
+  monetChromaScale: 1,
+  monetHueShift: 0,
+  monetToneShift: 0,
+  monetHarmonizeGrades: true,
   iconShape: 'cookie6',
   avatarShape: 'circle',
   thresholdIndex: 3,
@@ -380,23 +419,45 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     settings.paletteStyle,
   ]);
 
-  const tokens = useMemo(
-    () =>
-      generateM3ColorTokens(
-        effectiveSeedHex,
-        effectiveIsDark,
-        effectiveIsAmoled,
-        settings.contrastLevel,
-        effectiveStyle
-      ),
-    [
+  const tokens = useMemo(() => {
+    const key = buildM3TokenCacheKey(
       effectiveSeedHex,
       effectiveIsDark,
       effectiveIsAmoled,
       settings.contrastLevel,
       effectiveStyle,
-    ]
-  );
+      settings.monetChromaScale,
+      settings.monetHueShift,
+      settings.monetToneShift,
+      settings.monetHarmonizeGrades
+    );
+    if (precomputedCache && precomputedCache.key === key) {
+      return precomputedCache.tokens;
+    }
+    return generateM3ColorTokens(
+      effectiveSeedHex,
+      effectiveIsDark,
+      effectiveIsAmoled,
+      settings.contrastLevel,
+      effectiveStyle,
+      {
+        chromaScale: settings.monetChromaScale,
+        hueShift: settings.monetHueShift,
+        toneShift: settings.monetToneShift,
+        harmonizeGrades: settings.monetHarmonizeGrades,
+      }
+    );
+  }, [
+    effectiveSeedHex,
+    effectiveIsDark,
+    effectiveIsAmoled,
+    settings.contrastLevel,
+    effectiveStyle,
+    settings.monetChromaScale,
+    settings.monetHueShift,
+    settings.monetToneShift,
+    settings.monetHarmonizeGrades,
+  ]);
 
   // Inject CSS custom properties & design-system dataset on :root
   useEffect(() => {
@@ -532,27 +593,47 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, []);
 
+  const contextValue = useMemo<ThemeContextValue>(
+    () => ({
+      settings,
+      isMaterialYou,
+      isTransitioningDesignSystem: transitionTarget !== null,
+      tokens,
+      effectiveSeedHex,
+      systemDynamicColor,
+      effectiveIsDark,
+      effectiveIsAmoled,
+      effectiveThresholdLux,
+      currentLux,
+      hasHardwareLightSensor,
+      isWithinNightWindow,
+      updateSettings,
+      switchDesignSystemWithAnimation,
+      applyCourseClassCode,
+      refreshSystemDynamicColor,
+    }),
+    [
+      settings,
+      isMaterialYou,
+      transitionTarget,
+      tokens,
+      effectiveSeedHex,
+      systemDynamicColor,
+      effectiveIsDark,
+      effectiveIsAmoled,
+      effectiveThresholdLux,
+      currentLux,
+      hasHardwareLightSensor,
+      isWithinNightWindow,
+      updateSettings,
+      switchDesignSystemWithAnimation,
+      applyCourseClassCode,
+      refreshSystemDynamicColor,
+    ]
+  );
+
   return (
-    <ThemeContext.Provider
-      value={{
-        settings,
-        isMaterialYou,
-        isTransitioningDesignSystem: transitionTarget !== null,
-        tokens,
-        effectiveSeedHex,
-        systemDynamicColor,
-        effectiveIsDark,
-        effectiveIsAmoled,
-        effectiveThresholdLux,
-        currentLux,
-        hasHardwareLightSensor,
-        isWithinNightWindow,
-        updateSettings,
-        switchDesignSystemWithAnimation,
-        applyCourseClassCode,
-        refreshSystemDynamicColor,
-      }}
-    >
+    <ThemeContext.Provider value={contextValue}>
       {children}
       <DesignSystemTransitionOverlay
         targetMode={transitionTarget}
@@ -571,3 +652,30 @@ export function useM3Theme(): ThemeContextValue {
   }
   return ctx;
 }
+
+
+const FrozenThemeInner = React.memo<{ frozen: boolean; children: React.ReactNode }>(
+  ({ children }) => <>{children}</>,
+  (_prev, next) => next.frozen
+);
+
+/**
+ * Freezes theme context propagation to an obscured background subtree (e.g. Boletim behind
+ * Settings/MonetStudio) without unmounting it or losing scroll position. Eliminates ~200ms
+ * synchronous React re-renders of hidden screens during View Transitions.
+ */
+export const FreezeThemeContext: React.FC<{
+  frozen: boolean;
+  children: React.ReactNode;
+}> = ({ frozen, children }) => {
+  const live = useM3Theme();
+  const frozenRef = useRef<ThemeContextValue>(live);
+  if (!frozen) {
+    frozenRef.current = live;
+  }
+  return (
+    <ThemeContext.Provider value={frozen ? frozenRef.current : live}>
+      <FrozenThemeInner frozen={frozen}>{children}</FrozenThemeInner>
+    </ThemeContext.Provider>
+  );
+};

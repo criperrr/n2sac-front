@@ -177,6 +177,10 @@ export interface RankingPreferences {
   discoverable: boolean;
   /** Never exposed: out of the ranking, search and profiles. */
   invisible: boolean;
+  /** Allow others to see who follows me (default true). */
+  show_followers_list?: boolean;
+  /** Allow others to see who I follow (default true). */
+  show_following_list?: boolean;
   has_decided: boolean;
   updated_at: string;
 }
@@ -482,12 +486,17 @@ export interface PublicProfile {
   is_me: boolean;
   display_label: string;
   official_name?: string | null;
+  official_name_verified?: boolean;
   class_code: string;
   bio: string | null;
+  accent_hex?: string | null;
   avatar_url: string | null;
   banner_url: string | null;
   followers_count?: number;
   following_count?: number;
+  can_view_followers?: boolean;
+  can_view_following?: boolean;
+  tags?: AccountTagBadge[];
   relationship?: RelationshipStatus;
   connections?: PublicConnection[];
 }
@@ -654,7 +663,10 @@ export type RoomChatNotificationMode = 'all' | 'mentions' | 'muted';
 export interface NotificationPreferences {
   grades_enabled: boolean;
   announcements_enabled: boolean;
+  dev_announcements_enabled?: boolean;
   social_enabled: boolean;
+  social_messages_enabled?: boolean;
+  social_follows_enabled?: boolean;
   room_chat_mode: RoomChatNotificationMode;
   room_offtopic_mode: RoomChatNotificationMode;
   updated_at: string;
@@ -761,7 +773,15 @@ export interface DevAnnouncementComment {
   announcement_id: number;
   account_id: number;
   author_name: string;
+  author_avatar_url?: string | null;
+  author_role?: string;
+  author_tags?: AccountTagBadge[];
+  author_can_open_profile?: boolean;
   body: string;
+  pinned?: boolean;
+  reply_to_comment_id?: number | null;
+  reply_to_author_name?: string | null;
+  reply_to_preview?: string | null;
   is_mine: boolean;
   created_at: string;
 }
@@ -770,12 +790,19 @@ export interface DevAnnouncementItem {
   id: number;
   author_account_id: number;
   author_name: string;
+  author_avatar_url?: string | null;
+  author_role?: string;
+  author_tags?: AccountTagBadge[];
+  author_can_open_profile?: boolean;
   title: string;
   body: string;
   tag: string;
+  version_tag?: string | null;
+  highlights?: string[];
   pinned: boolean;
   image_data_url: string | null;
   read_by_me: boolean;
+  read_count?: number;
   comment_count: number;
   reactions: DevAnnouncementReaction[];
   poll_options: DevAnnouncementPollOption[];
@@ -852,4 +879,20 @@ export interface ClassroomMessagesPayload {
 export interface SendRoomMessagePayload {
   message: ClassroomChatMessage;
   rate_limit: ChatRateLimitStatus;
+}
+
+export type SurveyScoreValue = -2 | -1 | 0 | 1 | 2;
+export type SurveyMaterialYouUsage = 'always' | 'tried_prefer_default' | 'never_tried';
+
+export interface SurveyStatusPayload {
+  survey_id: string;
+  answered: boolean;
+  answered_at: string | null;
+}
+
+export interface SubmitSurveyPayload {
+  scores: Record<string, SurveyScoreValue>;
+  material_you_usage?: SurveyMaterialYouUsage | null;
+  comment?: string | null;
+  theme_snapshot?: Record<string, unknown>;
 }

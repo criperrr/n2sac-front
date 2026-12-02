@@ -440,10 +440,12 @@ export const ClassroomRankingView: React.FC<{
           )}
         </div>
 
-        {/* Scope & Year / Bimester Filters */}
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+        {/* Scope & Year / Bimester Filters (compact single-row scroll strips on narrow screens) */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
           <EnhancedConnectedButtonGroup<ClassroomRankingScope>
-            wrap={true}
+            wrap={false}
+            scrollable={true}
+            size="compact"
             value={scope}
             onChange={(s) => {
               setScope(s);
@@ -451,60 +453,80 @@ export const ClassroomRankingView: React.FC<{
               setShowCommonSubjectsList(false);
             }}
             options={[
-              { value: 'all', label: 'Todo o CTI', icon: <Trophy size={14} /> },
-              { value: 'grade_level', label: 'Mesmo Ano', icon: <GraduationCap size={14} /> },
-              { value: 'course', label: 'Mesmo Curso', icon: <Layers size={14} /> },
-              { value: 'integrado', label: 'Integrado', icon: <Sun size={14} /> },
-              { value: 'noturno', label: 'Noturno', icon: <Moon size={14} /> },
+              { value: 'all', label: 'Todo CTI', icon: <Trophy size={13} /> },
+              { value: 'grade_level', label: 'Mesmo Ano', icon: <GraduationCap size={13} /> },
+              { value: 'course', label: 'Curso', icon: <Layers size={13} /> },
+              { value: 'integrado', label: 'Integrado', icon: <Sun size={13} /> },
+              { value: 'noturno', label: 'Noturno', icon: <Moon size={13} /> },
             ]}
           />
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <div className="nsac-scroll-strip" style={{ gap: 6, maxWidth: '100%' }}>
             {availableYears.length > 1 && activeYear !== null && (
-              <EnhancedConnectedButtonGroup<number>
-                wrap={true}
-                value={activeYear}
-                onChange={(yr) => {
-                  setSelectedYear(yr);
-                  setCommonOnly(null);
-                  setShowCommonSubjectsList(false);
-                  setSubjectSearch('');
-                  setDebouncedSubject('');
-                }}
-                options={availableYears.map((yr, idx) => ({
-                  value: yr,
-                  label: String(yr),
-                  icon: idx === 0 ? <Calendar size={13} /> : undefined,
-                }))}
-              />
+              <>
+                <div style={{ flex: '0 0 auto' }}>
+                  <EnhancedConnectedButtonGroup<number>
+                    wrap={false}
+                    scrollable={false}
+                    size="compact"
+                    value={activeYear}
+                    onChange={(yr) => {
+                      setSelectedYear(yr);
+                      setCommonOnly(null);
+                      setShowCommonSubjectsList(false);
+                      setSubjectSearch('');
+                      setDebouncedSubject('');
+                    }}
+                    options={availableYears.map((yr, idx) => ({
+                      value: yr,
+                      label: String(yr),
+                      icon: idx === 0 ? <Calendar size={12} /> : undefined,
+                    }))}
+                  />
+                </div>
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 1,
+                    height: 18,
+                    flexShrink: 0,
+                    backgroundColor: tokens.outlineVariant,
+                    opacity: 0.7,
+                  }}
+                />
+              </>
             )}
 
-            <EnhancedConnectedButtonGroup<number>
-              wrap={true}
-              value={bimester}
-              onChange={setBimester}
-              options={[
-                { value: 0, label: 'Ano Todo' },
-                { value: 1, label: '1ºB' },
-                { value: 2, label: '2ºB' },
-                { value: 3, label: '3ºB' },
-                { value: 4, label: '4ºB' },
-              ]}
-            />
+            <div style={{ flex: '0 0 auto' }}>
+              <EnhancedConnectedButtonGroup<number>
+                wrap={false}
+                scrollable={false}
+                size="compact"
+                value={bimester}
+                onChange={setBimester}
+                options={[
+                  { value: 0, label: 'Ano' },
+                  { value: 1, label: '1ºB' },
+                  { value: 2, label: '2ºB' },
+                  { value: 3, label: '3ºB' },
+                  { value: 4, label: '4ºB' },
+                ]}
+              />
+            </div>
           </div>
-        </div>
 
-        {/* Sort By */}
-        <div style={{ marginTop: 10 }}>
+          {/* Sort By */}
           <EnhancedConnectedButtonGroup<ClassroomRankingSortBy>
-            wrap={true}
+            wrap={false}
+            scrollable={true}
+            size="compact"
             value={sortBy}
             onChange={setSortBy}
             options={[
-              { value: 'official_average', label: 'Score CTI', icon: <Trophy size={14} /> },
-              { value: 'raw_average', label: 'Média Bruta', icon: <Scale size={14} /> },
-              { value: 'momentum', label: 'Maior Evolução', icon: <TrendingUp size={14} /> },
-              { value: 'consistency', label: 'Constância', icon: <Target size={14} /> },
+              { value: 'official_average', label: 'Score CTI', icon: <Trophy size={13} /> },
+              { value: 'raw_average', label: 'Média Bruta', icon: <Scale size={13} /> },
+              { value: 'momentum', label: 'Evolução', icon: <TrendingUp size={13} /> },
+              { value: 'consistency', label: 'Constância', icon: <Target size={13} /> },
             ]}
           />
         </div>

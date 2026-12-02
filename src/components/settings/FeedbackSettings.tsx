@@ -295,11 +295,13 @@ export const FeedbackSettingsSection: React.FC<{
 
   return (
     <section
+      id="settings-section-feedback"
       style={{
         display: 'flex',
         flexDirection: 'column',
         gap: 4,
         marginTop: isMaterialYou ? 20 : 16,
+        borderRadius: isMaterialYou ? 28 : 14,
       }}
     >
       <div

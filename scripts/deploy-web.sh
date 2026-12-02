@@ -84,8 +84,23 @@ if [ ! -f "${ROOT_DIR}/dist/index.html" ]; then
   exit 1
 fi
 
+GIPHY_KEY="${VITE_GIPHY_API_KEY:-}"
+if [ -z "${GIPHY_KEY}" ] && [ -f "${ROOT_DIR}/.env.local" ]; then
+  GIPHY_KEY="$(grep -E '^VITE_GIPHY_API_KEY=' "${ROOT_DIR}/.env.local" | head -n 1 | cut -d= -f2- | tr -d '\r' | sed -E "s/^['\"]|['\"]\$//g")"
+fi
+if [ -n "${GIPHY_KEY}" ]; then
+  echo "[deploy-web] Injecting VITE_GIPHY_API_KEY from env/.env.local into Docker build..."
+else
+  echo "[deploy-web] WARNING: VITE_GIPHY_API_KEY not set (GIFs will be disabled in this build)." >&2
+fi
+
 echo "[deploy-web] Building n2sac-web:latest locally (fast BuildKit)..."
-docker build -f "${ROOT_DIR}/Dockerfile" -t n2sac-web:latest "${ROOT_DIR}"
+docker build \
+  --build-arg VITE_BUILD_ID="${BUILD_ID}" \
+  --build-arg VITE_GIPHY_API_KEY="${GIPHY_KEY}" \
+  -f "${ROOT_DIR}/Dockerfile" \
+  -t n2sac-web:latest \
+  "${ROOT_DIR}"
 
 echo "[deploy-web] Streaming pre-built n2sac-web:latest to ${REMOTE_USER}@${REMOTE_HOST} (no source rsync)..."
 docker save n2sac-web:latest | gzip | ssh -T -o LogLevel=ERROR "${REMOTE_USER}@${REMOTE_HOST}" "

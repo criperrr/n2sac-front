@@ -18,6 +18,7 @@ import { MorphingShapeIndicator } from '../components/expressive/ShapeMorph';
 import { useMinimumBusy } from '../theme/motion';
 import { PrivacySettingsCard } from '../components/PrivacySettingsCard';
 import { ProfileConnectionsCard } from '../components/profile/ProfileConnectionsCard';
+import { GoogleVerifiedTag } from '../components/profile/BrandIcons';
 import { SocialHubCard } from '../components/social/SocialHubCard';
 import { compressImageToDataUrl } from '../utils/imageCompress';
 import {
@@ -67,8 +68,20 @@ export const ProfileScreen: React.FC<{
   const [profile, setProfile] = useState<UserProfileData | null>(initialCached);
   const [displayName, setDisplayName] = useState(initialCached?.display_name ?? '');
   const [bio, setBio] = useState(initialCached?.bio ?? '');
+  const [accentHex, setAccentHex] = useState<string | null>(initialCached?.accent_hex ?? null);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(initialCached?.avatar_data_url ?? null);
   const [bannerUrl, setBannerUrl] = useState<string | null>(initialCached?.banner_data_url ?? null);
+
+  const PROFILE_ACCENTS: { hex: string; label: string }[] = [
+    { hex: '#10B981', label: 'Esmeralda' },
+    { hex: '#3B82F6', label: 'Azul' },
+    { hex: '#8B5CF6', label: 'Violeta' },
+    { hex: '#EC4899', label: 'Rosa' },
+    { hex: '#F43F5E', label: 'Rubi' },
+    { hex: '#F59E0B', label: 'Âmbar' },
+    { hex: '#06B6D4', label: 'Ciano' },
+    { hex: '#EAB308', label: 'Ouro' },
+  ];
   const [saving, setSaving] = useState(false);
   const showSaving = useMinimumBusy(saving);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -99,6 +112,8 @@ export const ProfileScreen: React.FC<{
           JSON.stringify(prev.restrictions ?? []) === JSON.stringify(data.restrictions ?? []) &&
           prev.display_name === data.display_name &&
           prev.bio === data.bio &&
+          prev.accent_hex === data.accent_hex &&
+          JSON.stringify(prev.tags ?? []) === JSON.stringify(data.tags ?? []) &&
           prev.avatar_data_url === data.avatar_data_url &&
           prev.banner_data_url === data.banner_data_url &&
           prev.verified_official_name === data.verified_official_name &&
@@ -109,6 +124,7 @@ export const ProfileScreen: React.FC<{
         );
         setDisplayName((prev) => (prev === (data.display_name ?? '') ? prev : (data.display_name ?? '')));
         setBio((prev) => (prev === (data.bio ?? '') ? prev : (data.bio ?? '')));
+        setAccentHex((prev) => (prev === (data.accent_hex ?? null) ? prev : (data.accent_hex ?? null)));
         setAvatarUrl((prev) => (prev === data.avatar_data_url ? prev : data.avatar_data_url));
         setBannerUrl((prev) => (prev === data.banner_data_url ? prev : data.banner_data_url));
       } catch {
@@ -159,11 +175,13 @@ export const ProfileScreen: React.FC<{
       const updated = await updateUserProfile(token, {
         display_name: displayName.trim() || null,
         bio: bio.trim() || null,
+        accent_hex: accentHex,
         avatar_data_url: avatarUrl,
         banner_data_url: bannerUrl,
       });
       setProfile(updated);
       // The server re-encodes new images: keep its version so the next save sends it unchanged.
+      setAccentHex(updated.accent_hex ?? null);
       setAvatarUrl(updated.avatar_data_url);
       setBannerUrl(updated.banner_data_url);
       setStatusMsg('Perfil salvo com sucesso!');
@@ -318,8 +336,9 @@ export const ProfileScreen: React.FC<{
                     style={{
                       padding: '5px 12px',
                       borderRadius: 999,
-                      backgroundColor: tokens.primaryContainer,
-                      color: tokens.onPrimaryContainer,
+                      backgroundColor: accentHex ? `${accentHex}24` : tokens.primaryContainer,
+                      color: accentHex ?? tokens.onPrimaryContainer,
+                      border: accentHex ? `1px solid ${accentHex}66` : undefined,
                       fontSize: '0.76rem',
                       fontWeight: 800,
                     }}
@@ -329,9 +348,31 @@ export const ProfileScreen: React.FC<{
                 )}
               </div>
 
-              <h1 style={{ margin: 0, fontSize: '1.45rem', fontWeight: 800 }}>
-                {shownName}
-              </h1>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h1 style={{ margin: 0, fontSize: '1.45rem', fontWeight: 800 }}>
+                  {shownName}
+                </h1>
+                {Boolean(profile?.verified_official_name) && (
+                  <GoogleVerifiedTag officialName={profile?.verified_official_name} />
+                )}
+                {(profile?.tags ?? []).map((tg) => (
+                  <span
+                    key={tg.slug}
+                    title={tg.description}
+                    style={{
+                      padding: '2px 9px',
+                      borderRadius: 999,
+                      fontSize: '0.7rem',
+                      fontWeight: 800,
+                      backgroundColor: `${tg.color_hex}22`,
+                      color: tg.color_hex,
+                      border: `1px solid ${tg.color_hex}55`,
+                    }}
+                  >
+                    {tg.label}
+                  </span>
+                ))}
+              </div>
               <div style={{ fontSize: '0.8rem', color: tokens.onSurfaceVariant, marginTop: 2 }}>
                 {accountProfile?.nsac_email ?? ''}
               </div>
@@ -343,16 +384,18 @@ export const ProfileScreen: React.FC<{
             </div>
           </div>
 
-          {/* Official Institutional Name Verification via Google (@unesp.br) */}
-          <GoogleOfficialNameCard
-            token={token}
-            nsacEmail={accountProfile?.nsac_email ?? null}
-            profile={profile}
-            onVerified={(updated) => {
-              setProfile(updated);
-              setStatusMsg(`Nome oficial confirmado via Google: ${updated.verified_official_name ?? updated.first_name}`);
-            }}
-          />
+          {/* Official Institutional Name Verification via Google (@unesp.br) — disappears once verified */}
+          {!profile?.verified_official_name && (
+            <GoogleOfficialNameCard
+              token={token}
+              nsacEmail={accountProfile?.nsac_email ?? null}
+              profile={profile}
+              onVerified={(updated) => {
+                setProfile(updated);
+                setStatusMsg(`Nome oficial confirmado via Google: ${updated.verified_official_name ?? updated.first_name}`);
+              }}
+            />
+          )}
 
           {/* Edit Profile Form */}
           <ExpressiveSegmentedCard index={0} total={1} style={{ padding: '20px 22px' }}>
@@ -405,6 +448,60 @@ export const ProfileScreen: React.FC<{
                     boxSizing: 'border-box',
                   }}
                 />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: tokens.onSurfaceVariant, marginBottom: 8, textTransform: 'uppercase' }}>
+                  Cor de Destaque do Perfil (visível para colegas)
+                </label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="dev-pill-press"
+                    onClick={() => setAccentHex(null)}
+                    style={{
+                      height: 32,
+                      padding: '0 12px',
+                      borderRadius: 999,
+                      border: `1.5px solid ${accentHex === null ? tokens.primary : tokens.outlineVariant}`,
+                      backgroundColor: accentHex === null ? tokens.primaryContainer : tokens.surfaceContainer,
+                      color: accentHex === null ? tokens.onPrimaryContainer : tokens.onSurfaceVariant,
+                      fontSize: '0.74rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Padrão
+                  </button>
+                  {PROFILE_ACCENTS.map((swatch) => {
+                    const active = accentHex?.toUpperCase() === swatch.hex;
+                    return (
+                      <button
+                        key={swatch.hex}
+                        type="button"
+                        title={swatch.label}
+                        aria-label={`Cor ${swatch.label}`}
+                        className="dev-pill-press"
+                        onClick={() => setAccentHex(swatch.hex)}
+                        style={{
+                          width: 30,
+                          height: 30,
+                          borderRadius: 999,
+                          border: active ? `2.5px solid ${tokens.onSurface}` : `1px solid ${swatch.hex}88`,
+                          backgroundColor: swatch.hex,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: '#fff',
+                          cursor: 'pointer',
+                          boxShadow: active ? `0 0 0 3px ${swatch.hex}44` : undefined,
+                        }}
+                      >
+                        {active && <Check size={14} strokeWidth={3} />}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {statusMsg && (

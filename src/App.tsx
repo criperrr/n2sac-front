@@ -1,6 +1,7 @@
 import { ProfileViewerProvider } from './components/profile/ProfileViewer';
 import { PushedPage } from './components/expressive/PushedPage';
 import { GradeNotificationModal } from './components/GradeNotificationModal';
+import { PushOnboardingModal } from './components/PushOnboardingModal';
 import {
   markSharePromptShown,
   ShareAppPromptModal,
@@ -12,6 +13,14 @@ import {
   markGoogleNamePromptSeen,
 } from './components/GoogleNamePromptModal';
 import { FeedbackQuickHubModal, FeedbackSettingsSection } from './components/settings/FeedbackSettings';
+import { QuickSurveyBanner } from './components/survey/QuickSurveyBanner';
+import {
+  trackFeatureUsage,
+  trackNotificationOpen,
+  trackNotificationReceived,
+  trackScreenChange,
+  updateUsageAccountPrefs,
+} from './telemetry/usageTelemetry';
 import { NotificationSettingsSection } from './components/settings/NotificationSettings';
 import {
   consumeNativeAccumulatedGrades,
@@ -19,6 +28,7 @@ import {
   initializePushNotifications,
   type AppPushEventDetail,
 } from './notifications/pushService';
+import { unregisterCurrentWebPush } from './notifications/webPushService';
 import {
   detectNewGradesAndUpdateSeen,
   markHighlightsAsSeen,
@@ -60,7 +70,7 @@ import {
 } from './components/ExpressiveNavigation';
 import { RankingConsentModal } from './components/RankingConsentModal';
 import { MorphingLoadingState } from './components/expressive/ShapeMorph';
-import { useM3Theme } from './theme/ThemeContext';
+import { FreezeThemeContext, useM3Theme } from './theme/ThemeContext';
 import { useBackLayer } from './navigation/backStack';
 import { useTabSwipeGesture } from './navigation/useTabSwipeGesture';
 import { WifiOff } from 'lucide-react';
@@ -106,6 +116,9 @@ export const App: React.FC = () => {
   // tab (Turma, Ranking, Frequência, Perfil, Boletim) stays mounted underneath and pressing
   // Back ALWAYS returns straight to where the user was.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusTarget, setSettingsFocusTarget] = useState<
+    'discord' | 'notifications' | 'feedback' | 'personalization' | null
+  >(null);
   const [sentinelaOpen, setSentinelaOpen] = useState(false);
   const [feedbackHub, setFeedbackHub] = useState<{ open: boolean; kind: FeedbackKind | null }>({
     open: false,
@@ -186,10 +199,51 @@ export const App: React.FC = () => {
     [activeTab]
   );
 
+  const openSettingsAt = useCallback(
+    (target: 'discord' | 'notifications' | 'feedback' | 'personalization' | null = null) => {
+      setSettingsFocusTarget(target);
+      setSettingsOpen(true);
+    },
+    []
+  );
+
+  // AOSP Settings deep-link: after Configurações finishes entering, smoothly scroll to the
+  // target section and play the standard AOSP highlight pulse to draw the user's eye.
+  useEffect(() => {
+    if (!settingsOpen || !settingsFocusTarget) return;
+    let highlightTimer: number | null = null;
+    let cleanupTimer: number | null = null;
+    let attempts = 0;
+
+    const tryFocus = () => {
+      const el = document.getElementById(`settings-section-${settingsFocusTarget}`);
+      if (!el) {
+        if (attempts++ < 10) {
+          highlightTimer = window.setTimeout(tryFocus, 100);
+        }
+        return;
+      }
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('nsac-aosp-highlight');
+      void el.offsetWidth;
+      el.classList.add('nsac-aosp-highlight');
+      cleanupTimer = window.setTimeout(() => {
+        el.classList.remove('nsac-aosp-highlight');
+        setSettingsFocusTarget(null);
+      }, 2100);
+    };
+
+    highlightTimer = window.setTimeout(tryFocus, 320);
+    return () => {
+      if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+      if (cleanupTimer !== null) window.clearTimeout(cleanupTimer);
+    };
+  }, [settingsOpen, settingsFocusTarget]);
+
   const selectTab = useCallback(
     (tab: AppTabId) => {
       if (tab === 'settings') {
-        setSettingsOpen(true);
+        openSettingsAt(null);
         return;
       }
       if (tab === 'sentinela') {
@@ -374,6 +428,8 @@ export const App: React.FC = () => {
   const [rankingRefreshSignal, setRankingRefreshSignal] = useState(0);
   const [turmaRefreshSignal, setTurmaRefreshSignal] = useState(0);
   const [pendingRoomChannel, setPendingRoomChannel] = useState<'chat' | 'off_topic' | null>(null);
+  const [pendingAnnouncementTab, setPendingAnnouncementTab] = useState<'turma' | 'dev' | null>(null);
+  const [highlightDevAnnouncementId, setHighlightDevAnnouncementId] = useState<number | null>(null);
   const [profileRefreshSignal, setProfileRefreshSignal] = useState(0);
   const [refreshCooldownUntil, setRefreshCooldownUntil] = useState<number | null>(null);
   const [isPageVisible, setIsPageVisible] = useState(
@@ -418,6 +474,7 @@ export const App: React.FC = () => {
 
   const handleLogout = useCallback(async () => {
     if (session) {
+      await unregisterCurrentWebPush(session.token).catch(() => {});
       await logoutNsacSession(session.token);
     }
     // Leaving the app level: backward shared axis Z back to the login screen.
@@ -508,16 +565,42 @@ export const App: React.FC = () => {
 
   // Route taps on grade, announcement and classroom-chat push notifications to the right screen/modal.
   useEffect(() => {
+    trackScreenChange(!session ? 'login' : settingsOpen ? 'settings' : sentinelaOpen ? 'sentinela' : activeTab);
+  }, [session, settingsOpen, sentinelaOpen, activeTab]);
+
+  useEffect(() => {
+    if (!rankingPrefs) return;
+    updateUsageAccountPrefs({
+      ranking_opted_in: rankingPrefs.opted_in,
+      ranking_hide_name: rankingPrefs.hide_name,
+      public_profile: rankingPrefs.public_profile,
+      invisible: rankingPrefs.invisible,
+      show_avatar: rankingPrefs.show_avatar,
+      show_followers_list: rankingPrefs.show_followers_list ?? true,
+      show_following_list: rankingPrefs.show_following_list ?? true,
+    });
+  }, [rankingPrefs]);
+
+  useEffect(() => {
     if (!session) return;
-    const handleAppPushOpen = (detail: AppPushEventDetail) => {
+    const handleAppPushOpen = (detail: AppPushEventDetail, isColdLaunch = false) => {
+      trackNotificationOpen(detail.kind, isColdLaunch);
       if (detail.kind === 'grade_update') {
         if (detail.highlights?.length) {
           markHighlightsAsSeen(session.account_id, detail.highlights);
         }
         setGradeNotifDetail(detail);
         void synchronizeAllData(false);
-      } else if (detail.kind === 'class_announcement') {
+      } else if (detail.kind === 'dev_announcement') {
         selectTab('turma');
+        setPendingAnnouncementTab('dev');
+        setTurmaRefreshSignal((n) => n + 1);
+        if (detail.announcementId) {
+          setHighlightDevAnnouncementId(detail.announcementId);
+        }
+      } else if (detail.kind === 'class_announcement' || detail.kind === 'representative_vote') {
+        selectTab('turma');
+        setPendingAnnouncementTab('turma');
         setTurmaRefreshSignal((n) => n + 1);
         if (detail.announcementId) {
           setHighlightAnnouncementId(detail.announcementId);
@@ -530,15 +613,22 @@ export const App: React.FC = () => {
     const onAppPush = (ev: Event) => {
       const detail = (ev as CustomEvent<AppPushEventDetail>).detail;
       if (!detail) return;
+      trackNotificationReceived(detail.kind);
       if (detail.kind === 'grade_update') {
         void synchronizeAllData(false);
-      } else if (detail.kind === 'class_announcement' || detail.kind === 'room_chat' || detail.kind === 'room_offtopic') {
+      } else if (
+        detail.kind === 'class_announcement' ||
+        detail.kind === 'dev_announcement' ||
+        detail.kind === 'representative_vote' ||
+        detail.kind === 'room_chat' ||
+        detail.kind === 'room_offtopic'
+      ) {
         setTurmaRefreshSignal((n) => n + 1);
       }
     };
     const onAppPushOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<AppPushEventDetail>).detail;
-      if (detail) handleAppPushOpen(detail);
+      if (detail) handleAppPushOpen(detail, false);
     };
     window.addEventListener('n2sac:app-push', onAppPush);
     window.addEventListener('n2sac:app-push-open', onAppPushOpen);
@@ -546,13 +636,13 @@ export const App: React.FC = () => {
     // Drain any cold-start notification tap captured before this effect registered.
     const pending = consumePendingAppPushOpen();
     if (pending) {
-      handleAppPushOpen(pending);
+      handleAppPushOpen(pending, true);
     } else {
       // User opened the app directly: if unread grade notifications accumulated while away,
       // show them immediately in the exact same "enquanto você estava fora" popup!
       const unreadWhileAway = consumeNativeAccumulatedGrades();
       if (unreadWhileAway) {
-        handleAppPushOpen(unreadWhileAway);
+        handleAppPushOpen(unreadWhileAway, true);
       }
     }
 
@@ -743,6 +833,7 @@ export const App: React.FC = () => {
 
   const handleManualRefresh = useCallback(
     (forceBackendRefresh = false) => {
+      trackFeatureUsage(forceBackendRefresh ? 'manual_refresh_force' : 'manual_refresh');
       if (forceBackendRefresh) {
         if (refreshCooldownUntil !== null) {
           // Inside 60s NSAC scrape cooldown: still refresh from server cache without hitting NSAC.
@@ -795,7 +886,7 @@ export const App: React.FC = () => {
     null;
 
   return (
-    <ProfileViewerProvider token={session.token}>
+    <ProfileViewerProvider token={session.token} accountId={session.account_id}>
       <ExpressiveNavigationShell
         activeTab={settingsOpen ? 'settings' : sentinelaOpen ? 'sentinela' : activeTab}
         onSelectTab={selectTab}
@@ -839,9 +930,14 @@ export const App: React.FC = () => {
             </span>
           </div>
         )}
+        <FreezeThemeContext frozen={settingsOpen || sentinelaOpen}>
+        <QuickSurveyBanner token={session.token} />
         <div
           key={activeTab}
           ref={tabSurfaceRef}
+          style={{
+            contentVisibility: settingsOpen || sentinelaOpen ? 'hidden' : undefined,
+          }}
           className={
             pageEntry === 'vt'
               ? 'nsac-page-vt'
@@ -868,8 +964,12 @@ export const App: React.FC = () => {
                 refreshSignal={turmaRefreshSignal}
                 initialOpenChannel={pendingRoomChannel}
                 onConsumedInitialChannel={() => setPendingRoomChannel(null)}
+                initialAnnouncementChannel={pendingAnnouncementTab}
+                onConsumedInitialAnnouncementChannel={() => setPendingAnnouncementTab(null)}
                 highlightAnnouncementId={highlightAnnouncementId}
                 onConsumedHighlightAnnouncement={() => setHighlightAnnouncementId(null)}
+                highlightDevAnnouncementId={highlightDevAnnouncementId}
+                onConsumedHighlightDevAnnouncement={() => setHighlightDevAnnouncementId(null)}
                 onRefreshingChange={setTabChildRefreshing}
               />
             )}
@@ -908,7 +1008,7 @@ export const App: React.FC = () => {
                 refreshCooldownUntil={refreshCooldownUntil}
                 isRefreshing={isRefreshing}
                 onManualRefresh={handleManualRefresh}
-                onOpenSettings={() => selectTab('settings')}
+                onOpenSettings={() => openSettingsAt('discord')}
               />
             )}
             {activeTab === 'profile' && (
@@ -926,6 +1026,7 @@ export const App: React.FC = () => {
             )}
           </Suspense>
         </div>
+        </FreezeThemeContext>
         {sentinelaOpen && (
           <PushedPage
             title="Alertas & Sentinela"
@@ -948,7 +1049,7 @@ export const App: React.FC = () => {
                 refreshCooldownUntil={refreshCooldownUntil}
                 isRefreshing={isRefreshing}
                 onManualRefresh={handleManualRefresh}
-                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenSettings={() => openSettingsAt('discord')}
               />
             </Suspense>
           </PushedPage>
@@ -1011,7 +1112,7 @@ export const App: React.FC = () => {
           accountProfile={accountProfile}
           detectedClassCode={effectiveClassCode}
           onClose={() => setFeedbackHub({ open: false, kind: null })}
-          onOpenSettingsHistory={() => setSettingsOpen(true)}
+          onOpenSettingsHistory={() => openSettingsAt('feedback')}
         />
         <GoogleNamePromptModal
           open={Boolean(
@@ -1032,6 +1133,18 @@ export const App: React.FC = () => {
             markGoogleNamePromptSeen(session.account_id);
             setGoogleNamePrompt(null);
           }}
+        />
+        <PushOnboardingModal
+          canPresent={Boolean(
+            !gradeNotifDetail &&
+              !sharePromptOpen &&
+              !googleNamePrompt &&
+              !(rankingPrefs && !rankingPrefs.has_decided)
+          )}
+          accountId={session.account_id}
+          token={session.token}
+          accountProfile={accountProfile}
+          onProfileUpdated={setAccountProfile}
         />
         <RankingConsentModal
           open={Boolean(rankingPrefs && !rankingPrefs.has_decided)}

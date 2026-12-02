@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { PublicConnection } from '../../api/types';
 import { useM3Theme } from '../../theme/ThemeContext';
-import { DiscordIcon, SpotifyIcon } from './BrandIcons';
+import { DiscordIcon, SpotifyIcon, SteamIcon } from './BrandIcons';
 
 interface ProviderMeta {
   label: string;
@@ -33,7 +33,7 @@ export function getConnectionProviderMeta(provider: string): ProviderMeta {
     case 'github':
       return { label: 'GitHub', accent: '#6E7681', icon: <Github size={14} /> };
     case 'steam':
-      return { label: 'Steam', accent: '#1B75BB', icon: <Gamepad2 size={14} /> };
+      return { label: 'Steam', accent: '#1B75BB', icon: <SteamIcon size={14} /> };
     case 'twitch':
       return { label: 'Twitch', accent: '#9146FF', icon: <Tv size={14} /> };
     case 'instagram':
@@ -62,7 +62,7 @@ export const ProfileConnectionsStrip: React.FC<{
   const [copiedProvider, setCopiedProvider] = useState<string | null>(null);
 
   const visible = (connections ?? []).filter(
-    (c) => c.provider === 'spotify' || c.provider === 'discord'
+    (c) => c.provider === 'spotify' || c.provider === 'discord' || c.provider === 'steam'
   );
   if (visible.length === 0) return null;
 

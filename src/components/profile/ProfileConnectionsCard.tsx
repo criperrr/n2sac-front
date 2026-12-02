@@ -3,6 +3,7 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
   BadgeCheck,
+  ChevronDown,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,10 +22,10 @@ import type { AccountConnection } from '../../api/types';
 import { openExternalUrl, preopenTabForWeb } from '../../platform/openExternal';
 import { useM3Theme } from '../../theme/ThemeContext';
 import { EnhancedMorphButton, ExpressiveSegmentedCard } from '../expressive/ExpressivePrimitives';
-import { DiscordIcon, SpotifyIcon } from './BrandIcons';
+import { DiscordIcon, SpotifyIcon, SteamIcon } from './BrandIcons';
 
 interface OAuthCardDef {
-  id: 'spotify' | 'discord';
+  id: 'spotify' | 'discord' | 'steam';
   label: string;
   tagline: string;
   accent: string;
@@ -46,6 +47,13 @@ const PROVIDERS: OAuthCardDef[] = [
     accent: '#5865F2',
     icon: <DiscordIcon size={20} />,
   },
+  {
+    id: 'steam',
+    label: 'Steam',
+    tagline: 'Mostre seu perfil verificado da Steam via OpenID',
+    accent: '#1B75BB',
+    icon: <SteamIcon size={20} />,
+  },
 ];
 
 export const ProfileConnectionsCard: React.FC<{
@@ -59,12 +67,15 @@ export const ProfileConnectionsCard: React.FC<{
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const data = await fetchAccountConnections(token);
       setConnections(
-        data.connections.filter((c) => c.provider === 'spotify' || c.provider === 'discord')
+        data.connections.filter(
+          (c) => c.provider === 'spotify' || c.provider === 'discord' || c.provider === 'steam'
+        )
       );
     } catch {
       // ignore offline
@@ -171,31 +182,78 @@ export const ProfileConnectionsCard: React.FC<{
         overflow: 'hidden',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-        <div
-          style={{
-            width: 36,
-            height: 36,
-            borderRadius: isMaterialYou ? 13 : 9,
-            backgroundColor: tokens.secondaryContainer,
-            color: tokens.onSecondaryContainer,
-            display: 'grid',
-            placeItems: 'center',
-            flexShrink: 0,
-          }}
-        >
-          <Link2 size={18} />
-        </div>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontWeight: 800, fontSize: '0.96rem', color: tokens.onSurface }}>
-            Contas conectadas
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        style={{
+          width: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 11,
+          padding: 0,
+          border: 'none',
+          background: 'transparent',
+          textAlign: 'left',
+          cursor: 'pointer',
+          color: 'inherit',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0 }}>
+          <div
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: isMaterialYou ? 13 : 9,
+              backgroundColor: tokens.secondaryContainer,
+              color: tokens.onSecondaryContainer,
+              display: 'grid',
+              placeItems: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Link2 size={18} />
           </div>
-          <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant }}>
-            Conecte seu Spotify e Discord com 1 toque via login oficial
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 800, fontSize: '0.96rem', color: tokens.onSurface }}>
+                Contas conectadas
+              </span>
+              {connections.length > 0 && (
+                <span
+                  style={{
+                    padding: '1px 7px',
+                    borderRadius: 999,
+                    fontSize: '0.7rem',
+                    fontWeight: 800,
+                    backgroundColor: tokens.primaryContainer,
+                    color: tokens.onPrimaryContainer,
+                  }}
+                >
+                  {connections.length}/{PROVIDERS.length}
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant }}>
+              {connections.length > 0 && !expanded
+                ? connections
+                    .map((c) => PROVIDERS.find((p) => p.id === c.provider)?.label ?? c.provider)
+                    .join(' • ')
+                : 'Conecte seu Spotify, Discord e Steam com 1 toque via login oficial'}
+            </div>
           </div>
         </div>
-      </div>
+        <ChevronDown
+          size={18}
+          color={tokens.onSurfaceVariant}
+          className={`nsac-chevron-spin${expanded ? ' is-open' : ''}`}
+          style={{ flexShrink: 0 }}
+        />
+      </button>
 
+      <div data-no-size-morph className={`nsac-collapse${expanded ? ' is-open' : ''}`}>
+        <div className="nsac-collapse-inner">
       {notice && (
         <div
           style={{
@@ -373,6 +431,8 @@ export const ProfileConnectionsCard: React.FC<{
             </div>
           );
         })}
+      </div>
+        </div>
       </div>
     </ExpressiveSegmentedCard>
   );

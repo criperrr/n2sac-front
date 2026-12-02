@@ -191,6 +191,16 @@ export const RankingScreen: React.FC<{
   const [comparisonError, setComparisonError] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const forceRefreshNextRef = useRef(false);
   const onPreferencesUpdatedRef = useRef(onPreferencesUpdated);
@@ -609,8 +619,12 @@ export const RankingScreen: React.FC<{
       <section
         data-no-size-morph
         style={{
-          borderRadius: isMaterialYou ? 32 : 16,
-          padding: isMaterialYou ? '24px 22px' : '24px 26px',
+          borderRadius: isMaterialYou ? (isMobile ? 24 : 32) : 16,
+          padding: isMobile
+            ? '14px 12px'
+            : isMaterialYou
+              ? '24px 22px'
+              : '24px 26px',
           backgroundColor: isMaterialYou ? tokens.surfaceContainerLow : tokens.background,
           border: `1px solid ${tokens.outlineVariant}`,
           minWidth: 0,
@@ -622,8 +636,8 @@ export const RankingScreen: React.FC<{
             flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 12,
-            marginBottom: rankingMode === 'students' ? 18 : 0,
+            gap: isMobile ? 8 : 12,
+            marginBottom: rankingMode === 'students' ? (isMobile ? 10 : 18) : 0,
             minWidth: 0,
           }}
         >
@@ -811,27 +825,76 @@ export const RankingScreen: React.FC<{
           )}
         </div>
 
-        {/* Find students by name / e-mail */}
-        <div style={{ marginBottom: 18 }}>
-          <div
-            style={{
-              fontSize: '0.74rem',
-              fontWeight: 800,
-              letterSpacing: '0.04em',
-              textTransform: 'uppercase',
-              color: tokens.primary,
-              margin: '0 0 8px',
-            }}
-          >
-            Encontrar alunos
-          </div>
-          <StudentSearch token={token} />
+        {/* Find students by name / e-mail (collapsible on mobile to keep filters & podium above the fold) */}
+        <div style={{ marginBottom: isMobile ? 10 : 14 }}>
+          {isMobile ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setMobileSearchOpen((o) => !o)}
+                className="dev-pill-press"
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '7px 12px',
+                  borderRadius: isMaterialYou ? 999 : 10,
+                  border: `1px solid ${mobileSearchOpen ? tokens.primary : tokens.outlineVariant}`,
+                  backgroundColor: mobileSearchOpen ? tokens.primaryContainer : tokens.surfaceContainerHigh,
+                  color: mobileSearchOpen ? tokens.onPrimaryContainer : tokens.onSurfaceVariant,
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Search size={14} />
+                  Encontrar alunos
+                </span>
+                <ChevronDown
+                  size={15}
+                  className={`nsac-chevron-spin${mobileSearchOpen ? ' is-open' : ''}`}
+                />
+              </button>
+              <div
+                data-no-size-morph
+                className={`nsac-collapse${mobileSearchOpen ? ' is-open' : ''}`}
+              >
+                <div className="nsac-collapse-inner">
+                  <div style={{ paddingTop: 8 }}>
+                    <StudentSearch token={token} />
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                style={{
+                  fontSize: '0.74rem',
+                  fontWeight: 800,
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
+                  color: tokens.primary,
+                  margin: '0 0 8px',
+                }}
+              >
+                Encontrar alunos
+              </div>
+              <StudentSearch token={token} />
+            </>
+          )}
         </div>
 
-        {/* Scope & Bimester Filters */}
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+        {/* Compact 3-Row Filter Stack: 1 single scrollable strip per dimension on mobile */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: isMobile ? 6 : 8, minWidth: 0 }}>
+          {/* Row 1: Scope */}
           <EnhancedConnectedButtonGroup<RankingScope>
-            wrap={true}
+            wrap={!isMobile}
+            scrollable={true}
+            size="compact"
             value={scope}
             onChange={(s) => {
               setScope(s);
@@ -843,70 +906,128 @@ export const RankingScreen: React.FC<{
               setSelectedPeerId(null);
             }}
             options={[
-              { value: 'class', label: `Minha Turma (${effectiveClassCode ?? 'CTI'})`, icon: <Users size={14} /> },
-              { value: 'grade_level', label: `${gradeLabel} (Todos cursos)`, icon: <GraduationCap size={14} /> },
-              { value: 'course', label: courseLabel, icon: <Layers size={14} /> },
-              { value: 'school', label: 'Todo o CTI', icon: <Trophy size={14} /> },
-              { value: 'friends', label: 'Amigos', icon: <HeartHandshake size={14} /> },
+              {
+                value: 'class',
+                label: isMobile
+                  ? `Turma ${effectiveClassCode ?? 'CTI'}`
+                  : `Minha Turma (${effectiveClassCode ?? 'CTI'})`,
+                icon: <Users size={13} />,
+              },
+              {
+                value: 'grade_level',
+                label: isMobile ? gradeLabel : `${gradeLabel} (Todos cursos)`,
+                icon: <GraduationCap size={13} />,
+              },
+              { value: 'course', label: courseLabel, icon: <Layers size={13} /> },
+              { value: 'school', label: isMobile ? 'Todo CTI' : 'Todo o CTI', icon: <Trophy size={13} /> },
+              { value: 'friends', label: 'Amigos', icon: <HeartHandshake size={13} /> },
             ]}
           />
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          {/* Row 2: Year + Bimester combined into 1 single compact strip */}
+          <div
+            className="nsac-scroll-strip"
+            style={{
+              gap: 6,
+              flexWrap: isMobile ? 'nowrap' : 'wrap',
+              maxWidth: '100%',
+            }}
+          >
             {availableYears.length > 1 && activeYear !== null && (
-              <EnhancedConnectedButtonGroup<number>
-                wrap={true}
-                value={activeYear}
-                onChange={(yr) => {
-                  setSelectedYear(yr);
-                  setCommonOnly(null);
-                  setShowCommonSubjectsList(false);
-                  setSelectedPeerId(null);
-                  setSubjectSearch('');
-                  setDebouncedSubject('');
-                }}
-                options={availableYears.map((yr, idx) => ({
-                  value: yr,
-                  label: String(yr),
-                  icon: idx === 0 ? <Calendar size={13} /> : undefined,
-                }))}
-              />
+              <>
+                <div style={{ flex: '0 0 auto' }}>
+                  <EnhancedConnectedButtonGroup<number>
+                    wrap={false}
+                    scrollable={false}
+                    size="compact"
+                    value={activeYear}
+                    onChange={(yr) => {
+                      setSelectedYear(yr);
+                      setCommonOnly(null);
+                      setShowCommonSubjectsList(false);
+                      setSelectedPeerId(null);
+                      setSubjectSearch('');
+                      setDebouncedSubject('');
+                    }}
+                    options={availableYears.map((yr, idx) => ({
+                      value: yr,
+                      label: String(yr),
+                      icon: idx === 0 ? <Calendar size={12} /> : undefined,
+                    }))}
+                  />
+                </div>
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 1,
+                    height: 18,
+                    flexShrink: 0,
+                    backgroundColor: tokens.outlineVariant,
+                    opacity: 0.7,
+                  }}
+                />
+              </>
             )}
 
-            <EnhancedConnectedButtonGroup<number>
-              wrap={true}
-              value={bimester}
-              onChange={setBimester}
-              options={[
-                { value: 0, label: 'Ano Todo' },
-                { value: 1, label: '1ºB' },
-                { value: 2, label: '2ºB' },
-                { value: 3, label: '3ºB' },
-                { value: 4, label: '4ºB' },
-              ]}
-            />
+            <div style={{ flex: '0 0 auto' }}>
+              <EnhancedConnectedButtonGroup<number>
+                wrap={false}
+                scrollable={false}
+                size="compact"
+                value={bimester}
+                onChange={setBimester}
+                options={[
+                  { value: 0, label: isMobile ? 'Ano' : 'Ano Todo' },
+                  { value: 1, label: '1ºB' },
+                  { value: 2, label: '2ºB' },
+                  { value: 3, label: '3ºB' },
+                  { value: 4, label: '4ºB' },
+                ]}
+              />
+            </div>
           </div>
-        </div>
 
-        {/* Ranking Modes (Sort By) */}
-        <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          {/* Row 3: Sort By */}
           <EnhancedConnectedButtonGroup<RankingSortBy>
-            wrap={true}
+            wrap={!isMobile}
+            scrollable={true}
+            size="compact"
             value={scope === 'class' && sortBy === 'raw_average' ? 'personal_average' : sortBy}
             onChange={setSortBy}
             options={
               scope === 'class'
                 ? [
-                    { value: 'personal_average', label: 'Média', icon: <Trophy size={14} /> },
-                    { value: 'delta_vs_class', label: 'Destaque vs. Sala', icon: <Sparkles size={14} /> },
-                    { value: 'momentum', label: 'Maior Evolução', icon: <TrendingUp size={14} /> },
-                    { value: 'consistency', label: 'Constância', icon: <Target size={14} /> },
+                    { value: 'personal_average', label: 'Média', icon: <Trophy size={13} /> },
+                    {
+                      value: 'delta_vs_class',
+                      label: isMobile ? 'vs. Sala' : 'Destaque vs. Sala',
+                      icon: <Sparkles size={13} />,
+                    },
+                    {
+                      value: 'momentum',
+                      label: isMobile ? 'Evolução' : 'Maior Evolução',
+                      icon: <TrendingUp size={13} />,
+                    },
+                    { value: 'consistency', label: 'Constância', icon: <Target size={13} /> },
                   ]
                 : [
-                    { value: 'personal_average', label: 'Score CTI', icon: <Trophy size={14} /> },
-                    { value: 'raw_average', label: 'Média Bruta', icon: <Scale size={14} /> },
-                    { value: 'delta_vs_class', label: 'Destaque vs. Sala', icon: <Sparkles size={14} /> },
-                    { value: 'momentum', label: 'Maior Evolução', icon: <TrendingUp size={14} /> },
-                    { value: 'consistency', label: 'Constância', icon: <Target size={14} /> },
+                    { value: 'personal_average', label: 'Score CTI', icon: <Trophy size={13} /> },
+                    {
+                      value: 'raw_average',
+                      label: isMobile ? 'Bruta' : 'Média Bruta',
+                      icon: <Scale size={13} />,
+                    },
+                    {
+                      value: 'delta_vs_class',
+                      label: isMobile ? 'vs. Sala' : 'Destaque vs. Sala',
+                      icon: <Sparkles size={13} />,
+                    },
+                    {
+                      value: 'momentum',
+                      label: isMobile ? 'Evolução' : 'Maior Evolução',
+                      icon: <TrendingUp size={13} />,
+                    },
+                    { value: 'consistency', label: 'Constância', icon: <Target size={13} /> },
                   ]
             }
           />

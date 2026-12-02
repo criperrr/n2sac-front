@@ -14,13 +14,29 @@ export const AnimatedImageLightbox: React.FC<{
   token: string;
   src: string;
   alt: string;
+  originEl?: HTMLElement | null;
   onClose: () => void;
-}> = ({ token, src, alt, onClose }) => {
+}> = ({ token, src, alt, originEl = null, onClose }) => {
   const scrimRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const isLowEnd =
+    typeof document !== 'undefined' &&
+    document.documentElement.classList.contains('n2sac-low-end');
+
+  const computeOriginTransform = useCallback((): string => {
+    if (!originEl || !cardRef.current) return 'scale(0.84)';
+    const o = originEl.getBoundingClientRect();
+    const c = cardRef.current.getBoundingClientRect();
+    if (!o.width || !c.width) return 'scale(0.84)';
+    const dx = (o.left + o.width / 2 - (c.left + c.width / 2)) * 0.35;
+    const dy = (o.top + o.height / 2 - (c.top + c.height / 2)) * 0.35;
+    const s = Math.max(0.55, Math.min(0.92, o.width / Math.max(c.width, 1)));
+    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${s.toFixed(3)})`;
+  }, [originEl]);
 
   useLayoutEffect(() => {
     if (prefersReducedMotion()) return;
@@ -29,14 +45,15 @@ export const AnimatedImageLightbox: React.FC<{
       easing: EASING.standardDecelerate,
       fill: 'backwards',
     });
+    const startTransform = computeOriginTransform();
     cardRef.current?.animate(
       [
-        { transform: 'scale(0.84)', opacity: 0 },
-        { transform: 'scale(1)', opacity: 1 },
+        { transform: startTransform, opacity: 0 },
+        { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
       ],
-      { duration: 260, easing: EASING.emphasizedDecelerate, fill: 'backwards' }
+      { duration: 280, easing: EASING.emphasizedDecelerate, fill: 'backwards' }
     );
-  }, []);
+  }, [computeOriginTransform]);
 
   const close = useCallback(() => {
     if (closingRef.current) return;
@@ -53,15 +70,16 @@ export const AnimatedImageLightbox: React.FC<{
       easing: EASING.standardAccelerate,
       fill: 'forwards',
     });
+    const endTransform = computeOriginTransform();
     const anim = card.animate(
       [
-        { transform: 'scale(1)', opacity: 1 },
-        { transform: 'scale(0.84)', opacity: 0 },
+        { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+        { transform: endTransform, opacity: 0 },
       ],
       { duration: 190, easing: EASING.emphasizedAccelerate, fill: 'forwards' }
     );
     anim.finished.then(() => onCloseRef.current());
-  }, []);
+  }, [computeOriginTransform]);
 
   useBackLayer(
     true,
@@ -98,7 +116,9 @@ export const AnimatedImageLightbox: React.FC<{
         position: 'fixed',
         inset: 0,
         zIndex: 10200,
-        backgroundColor: 'rgba(0, 0, 0, 0.9)',
+        backgroundColor: 'rgba(0, 0, 0, 0.88)',
+        backdropFilter: isLowEnd ? undefined : 'blur(10px)',
+        WebkitBackdropFilter: isLowEnd ? undefined : 'blur(10px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -143,18 +163,32 @@ export const AnimatedImageLightbox: React.FC<{
           justifyContent: 'center',
         }}
       >
-        <AuthMediaImage
-          token={token}
-          src={src}
-          alt={alt}
-          style={{
-            maxWidth: '100%',
-            maxHeight: '88dvh',
-            borderRadius: 16,
-            objectFit: 'contain',
-            display: 'block',
-          }}
-        />
+        {src.startsWith('data:') ? (
+          <img
+            src={src}
+            alt={alt}
+            style={{
+              maxWidth: '100%',
+              maxHeight: '88dvh',
+              borderRadius: 16,
+              objectFit: 'contain',
+              display: 'block',
+            }}
+          />
+        ) : (
+          <AuthMediaImage
+            token={token}
+            src={src}
+            alt={alt}
+            style={{
+              maxWidth: '100%',
+              maxHeight: '88dvh',
+              borderRadius: 16,
+              objectFit: 'contain',
+              display: 'block',
+            }}
+          />
+        )}
       </div>
     </div>,
     document.body

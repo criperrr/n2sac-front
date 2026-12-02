@@ -25,10 +25,12 @@ import './index.css';
 import { installMotionTokens } from './theme/motion';
 import { installContentSizeMorph } from './theme/contentSizeMorph';
 import { installDiagnostics } from './telemetry/diagnostics';
+import { installUsageTelemetry } from './telemetry/usageTelemetry';
 import { finishBootSplash } from './updater/bootSplash';
 import { registerOfflineServiceWorker } from './offline/offlineStore';
 
 installDiagnostics();
+installUsageTelemetry();
 installMotionTokens();
 installKeyboardInsets();
 installContentSizeMorph();
@@ -91,12 +93,15 @@ const TelemetryBootstrap: React.FC = () => {
   }, [consent]);
 
   useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
     const forceWebViewRepaint = () => {
       if (document.visibilityState === 'hidden') return;
       const root = document.documentElement;
-      root.style.transform = 'translateZ(0)';
+      // Avoid setting `transform` on <html>: it creates a new containing block for
+      // `position: fixed` overlays (PushedPage) and resets their internal scrollTop to 0.
+      root.style.opacity = '0.999';
       window.requestAnimationFrame(() => {
-        root.style.transform = '';
+        root.style.opacity = '';
       });
     };
     document.addEventListener('visibilitychange', forceWebViewRepaint);

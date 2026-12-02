@@ -10,9 +10,15 @@ import {
   Smartphone,
   Feather,
   Layers,
+  BookmarkPlus,
   Check,
+  ChevronRight,
+  Paintbrush,
+  Pencil,
   RefreshCw,
-  Settings,
+  Shuffle,
+  Trash2,
+  Wand2,
 } from 'lucide-react';
 import {
   applyOtaUpdate,
@@ -24,26 +30,48 @@ import {
   type ServerVersionSnapshot,
 } from '../updater/autoUpdater';
 import {
-  APERTURE_PALETTE_PRESETS,
-  detectCoursePresetFromClassCode,
   EDITORIAL_PRESET_ID,
   EDITORIAL_SEED_HEX,
+  generateM3ColorTokens,
   type AvatarShapeVariant,
   type IconShapeVariant,
   type ThemeMode,
   resolveAvatarRadius,
 } from '../theme/materialYou';
-import { useM3Theme } from '../theme/ThemeContext';
+import {
+  addOrBumpSavedMonetPreset,
+  deleteSavedMonetPreset,
+  loadSavedMonetPresets,
+  renameSavedMonetPreset,
+  subscribeSavedMonetPresets,
+  type SavedMonetPreset,
+} from '../theme/savedPresets';
+import {
+  generateFullRandomMonetOffThread,
+  generateM3TokensOffThread,
+} from '../theme/monetWorkerClient';
+import { MonetStudioPage } from './MonetStudioPage';
+import { ExpressiveModal, ModalHeader } from '../components/expressive/ExpressiveModal';
+import {
+  applyM3TokensToRoot,
+  buildM3TokenCacheKey,
+  FreezeThemeContext,
+  primePrecomputedM3Tokens,
+  useM3Theme,
+} from '../theme/ThemeContext';
+import { runCircularThemeTransition } from '../theme/viewTransition';
 import {
   ApertureThemeSwatch,
   EnhancedConnectedButtonGroup,
+  EnhancedMorphButton,
   ExpressiveSegmentedCard,
-  ExpressiveSwitch,
   IconShapeContainer,
   MainSwitchPillCard,
 } from '../components/expressive/ExpressivePrimitives';
 import { MorphingShapeIndicator } from '../components/expressive/ShapeMorph';
 import { useMinimumBusy } from '../theme/motion';
+
+const UNSAVED_RANDOM_PRESET_ID = 'unsaved-random-monet';
 
 export const AdaptiveStudioScreen: React.FC<{
   detectedClassCode: string | null;
@@ -54,6 +82,8 @@ export const AdaptiveStudioScreen: React.FC<{
     isTransitioningDesignSystem,
     tokens,
     effectiveSeedHex,
+    effectiveIsDark,
+    effectiveIsAmoled,
     systemDynamicColor,
     updateSettings,
     switchDesignSystemWithAnimation,
@@ -77,7 +107,20 @@ export const AdaptiveStudioScreen: React.FC<{
   const [updateResult, setUpdateResult] = useState<NativeUpdateInfo | null>(null);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
   const [latestServer, setLatestServer] = useState<ServerVersionSnapshot>({ version: null, apkVersion: null });
+  const [monetStudioOpen, setMonetStudioOpen] = useState(false);
+  const [designCtaPressed, setDesignCtaPressed] = useState(false);
+  const [savedPresets, setSavedPresets] = useState<SavedMonetPreset[]>(() => loadSavedMonetPresets());
+  const [presetsModalOpen, setPresetsModalOpen] = useState(false);
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [editingPresetName, setEditingPresetName] = useState('');
+  const [randomizingPreset, setRandomizingPreset] = useState(false);
   const isNative = Capacitor.isNativePlatform();
+
+  useEffect(() => {
+    return subscribeSavedMonetPresets(() => {
+      setSavedPresets(loadSavedMonetPresets());
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,6 +151,125 @@ export const AdaptiveStudioScreen: React.FC<{
     }
   };
 
+  const editorialPreview = useMemo(() => {
+    const t = generateM3ColorTokens(EDITORIAL_SEED_HEX, effectiveIsDark, false, 0, 'editorial');
+    return {
+      primary: t.primary,
+      secondary: t.primaryContainer,
+      tertiary: t.onPrimaryContainer,
+    };
+  }, [effectiveIsDark]);
+
+  const savedPresetPreviews = useMemo(() => {
+    const map: Record<string, { primary: string; secondary: string; tertiary: string }> = {};
+    for (const p of savedPresets) {
+      const t = generateM3ColorTokens(
+        p.seedHex,
+        effectiveIsDark,
+        false,
+        p.contrastLevel,
+        p.paletteStyle,
+        {
+          chromaScale: p.monetChromaScale,
+          hueShift: p.monetHueShift,
+          toneShift: p.monetToneShift,
+          harmonizeGrades: p.monetHarmonizeGrades,
+        }
+      );
+      map[p.id] = { primary: t.primary, secondary: t.secondary, tertiary: t.tertiary };
+    }
+    return map;
+  }, [savedPresets, effectiveIsDark]);
+
+  const applySavedPreset = (preset: SavedMonetPreset, origin?: HTMLElement | null) => {
+    runCircularThemeTransition(origin, () =>
+      updateSettings({
+        designSystem: 'material-you',
+        presetId: preset.id,
+        seedHex: preset.seedHex,
+        paletteStyle: preset.paletteStyle,
+        contrastLevel: preset.contrastLevel,
+        monetChromaScale: preset.monetChromaScale,
+        monetHueShift: preset.monetHueShift,
+        monetToneShift: preset.monetToneShift,
+        monetHarmonizeGrades: preset.monetHarmonizeGrades,
+        autoCourseSeed: false,
+        useSystemDynamicColor: false,
+      })
+    );
+  };
+
+  const handleQuickRandomPreset = async (origin?: HTMLElement | null) => {
+    if (randomizingPreset) return;
+    setRandomizingPreset(true);
+    try {
+      const curStyle = settings.paletteStyle === 'editorial' ? 'expressive' : settings.paletteStyle;
+      const next = await generateFullRandomMonetOffThread(curStyle);
+      const advanced = {
+        chromaScale: next.monetChromaScale,
+        hueShift: next.monetHueShift,
+        toneShift: next.monetToneShift,
+        harmonizeGrades: next.monetHarmonizeGrades,
+      };
+      const workerResult = await generateM3TokensOffThread({
+        seedHex: next.seedHex,
+        isDark: effectiveIsDark,
+        isAmoled: effectiveIsAmoled,
+        contrastLevel: next.contrastLevel,
+        style: next.paletteStyle,
+        advanced,
+        includeSchemePreviews: false,
+      });
+      const cacheKey = buildM3TokenCacheKey(
+        next.seedHex,
+        effectiveIsDark,
+        effectiveIsAmoled,
+        next.contrastLevel,
+        next.paletteStyle,
+        next.monetChromaScale,
+        next.monetHueShift,
+        next.monetToneShift,
+        next.monetHarmonizeGrades
+      );
+      primePrecomputedM3Tokens(cacheKey, workerResult.tokens);
+      runCircularThemeTransition(origin, () => {
+        applyM3TokensToRoot(workerResult.tokens);
+        updateSettings({
+          designSystem: 'material-you',
+          presetId: UNSAVED_RANDOM_PRESET_ID,
+          seedHex: next.seedHex,
+          paletteStyle: next.paletteStyle,
+          contrastLevel: next.contrastLevel,
+          monetChromaScale: next.monetChromaScale,
+          monetHueShift: next.monetHueShift,
+          monetToneShift: next.monetToneShift,
+          monetHarmonizeGrades: next.monetHarmonizeGrades,
+          autoCourseSeed: false,
+          useSystemDynamicColor: false,
+        });
+      });
+    } finally {
+      setRandomizingPreset(false);
+    }
+  };
+
+  const hasUnsavedRandom =
+    !settings.useSystemDynamicColor && settings.presetId === UNSAVED_RANDOM_PRESET_ID;
+
+  const handleSaveCurrentRandom = () => {
+    if (!hasUnsavedRandom) return;
+    const saved = addOrBumpSavedMonetPreset({
+      seedHex: settings.seedHex,
+      paletteStyle: settings.paletteStyle === 'editorial' ? 'expressive' : settings.paletteStyle,
+      contrastLevel: settings.contrastLevel ?? 0,
+      monetChromaScale: settings.monetChromaScale ?? 1,
+      monetHueShift: settings.monetHueShift ?? 0,
+      monetToneShift: settings.monetToneShift ?? 0,
+      monetHarmonizeGrades: settings.monetHarmonizeGrades ?? true,
+    });
+    updateSettings({ presetId: saved.id });
+  };
+
   const formatShortV = (v: string | null) => (v ? `v${v.replace(/^v/i, '')}` : '—');
   const installedWebV = formatShortV(getEffectiveAppVersion());
   const installedApkV = formatShortV(getInstalledNativeVersion());
@@ -116,6 +278,7 @@ export const AdaptiveStudioScreen: React.FC<{
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 18 : 20 }}>
+      <FreezeThemeContext frozen={monetStudioOpen}>
       {/* 0. APP UPDATES SECTION (TOP OF CONFIGURAÇÕES) */}
       <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <ExpressiveSegmentedCard index={0} total={1} style={{ padding: isMaterialYou ? '18px 20px' : '20px 24px' }}>
@@ -233,45 +396,37 @@ export const AdaptiveStudioScreen: React.FC<{
         </ExpressiveSegmentedCard>
       </section>
 
-      {/* 1. HERO HEADER & DESIGN SYSTEM SWITCHER (Design Padrão OpenAI vs Redesign Material You) */}
+      {/* 1. UNIFIED PERSONALIZAÇÃO SECTION (Arquitetura, Modo, Monet, Cores, Avatares & Ícones) */}
       <section
+        id="settings-section-personalization"
         style={{
-          borderRadius: isMaterialYou ? 32 : 16,
-          padding: isMaterialYou ? '24px 22px' : '28px 28px',
+          borderRadius: isMaterialYou ? 28 : 16,
+          padding: isMaterialYou
+            ? 'clamp(16px, 4vw, 24px) clamp(12px, 3vw, 20px)'
+            : 'clamp(16px, 4vw, 24px) clamp(14px, 3.4vw, 22px)',
           backgroundColor: isMaterialYou ? tokens.surfaceContainerLow : tokens.background,
           border: `1px solid ${tokens.outlineVariant}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 16,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 20 }}>
-          <IconShapeContainer size={isMaterialYou ? 52 : 42} active>
-            <Settings size={isMaterialYou ? 22 : 20} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 6 }}>
+          <IconShapeContainer size={isMaterialYou ? 50 : 42} active>
+            <Paintbrush size={isMaterialYou ? 21 : 19} />
           </IconShapeContainer>
-          <div>
-            <div
-              style={{
-                fontSize: '0.73rem',
-                fontWeight: 500,
-                color: tokens.onSurfaceVariant,
-                textTransform: 'uppercase',
-                letterSpacing: '0.04em',
-                marginBottom: 4,
-              }}
-            >
-              Personalização • n²sac
-            </div>
-            <h1
-              className={!isMaterialYou ? 'openai-serif-display' : undefined}
-              style={{
-                margin: 0,
-                fontSize: isMaterialYou ? '1.7rem' : '2.35rem',
-                fontWeight: isMaterialYou ? 800 : 400,
-                letterSpacing: '-0.02em',
-                lineHeight: 1.1,
-              }}
-            >
-              Configurações
-            </h1>
-          </div>
+          <h1
+            className={!isMaterialYou ? 'openai-serif-display' : undefined}
+            style={{
+              margin: 0,
+              fontSize: isMaterialYou ? '1.65rem' : '2.15rem',
+              fontWeight: isMaterialYou ? 800 : 400,
+              letterSpacing: '-0.02em',
+              lineHeight: 1.1,
+            }}
+          >
+            Personalização
+          </h1>
         </div>
 
         {/* DESIGN SYSTEM ARCHITECTURE SELECTOR CARDS */}
@@ -491,7 +646,11 @@ export const AdaptiveStudioScreen: React.FC<{
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => updateSettings({ mode: opt.value })}
+                  onClick={(e) =>
+                    runCircularThemeTransition(e.currentTarget, () =>
+                      updateSettings({ mode: opt.value })
+                    )
+                  }
                   style={{
                     display: 'flex',
                     flexDirection: 'column',
@@ -516,12 +675,18 @@ export const AdaptiveStudioScreen: React.FC<{
             })}
           </div>
         </div>
-      </section>
 
-      {/* 2. COLOR PALETTES & COURSE THEME (Always available in BOTH design systems!) */}
-      <section style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 4 : 12 }}>
-        {isAndroid && (
-          <div style={{ marginBottom: 6 }}>
+        {/* 2. COLOR PALETTES, MONET STUDIO & SHAPES (unified inside Personalização) */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 6 : 12 }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isAndroid ? 'repeat(auto-fit, minmax(250px, 1fr))' : 'minmax(0, 1fr)',
+              gap: 10,
+              marginBottom: 4,
+            }}
+          >
+          {isAndroid && (
             <MainSwitchPillCard
               title="Usar cores do sistema"
               subtitle={
@@ -542,96 +707,250 @@ export const AdaptiveStudioScreen: React.FC<{
               }}
               icon={<Smartphone size={20} />}
             />
-          </div>
-        )}
+          )}
+
+          {/* Dedicated Custom Monet Studio Entry Card (elastic scale press) */}
+          <button
+            type="button"
+            onPointerDown={() => setDesignCtaPressed(true)}
+            onPointerUp={() => setDesignCtaPressed(false)}
+            onPointerLeave={() => setDesignCtaPressed(false)}
+            onPointerCancel={() => setDesignCtaPressed(false)}
+            onClick={() => {
+              setDesignCtaPressed(false);
+              window.setTimeout(() => setMonetStudioOpen(true), 120);
+            }}
+            style={{
+              width: '100%',
+              textAlign: 'left',
+              padding: isMaterialYou ? '16px 18px' : '15px 18px',
+              borderRadius: isMaterialYou ? 26 : 16,
+              border: `1.5px solid ${
+                !settings.useSystemDynamicColor && settings.presetId !== EDITORIAL_PRESET_ID
+                  ? tokens.primary
+                  : tokens.outlineVariant
+              }`,
+              backgroundColor:
+                !settings.useSystemDynamicColor && settings.presetId !== EDITORIAL_PRESET_ID
+                  ? tokens.primaryContainer
+                  : isMaterialYou
+                    ? tokens.surfaceContainer
+                    : tokens.surfaceContainerLow,
+              color:
+                !settings.useSystemDynamicColor && settings.presetId !== EDITORIAL_PRESET_ID
+                  ? tokens.onPrimaryContainer
+                  : tokens.onSurface,
+              cursor: 'pointer',
+              transform: designCtaPressed ? 'scale(0.955)' : 'scale(1)',
+              transition: designCtaPressed
+                ? 'transform 110ms cubic-bezier(0.2, 0, 0, 1)'
+                : 'transform 460ms cubic-bezier(0.34, 1.56, 0.64, 1)',
+              willChange: 'transform',
+              WebkitTapHighlightColor: 'transparent',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                <IconShapeContainer
+                  size={42}
+                  active
+                  containerColor={tokens.primaryContainer}
+                  contentColor={tokens.onPrimaryContainer}
+                >
+                  <Wand2 size={19} />
+                </IconShapeContainer>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 800, fontSize: '0.96rem' }}>
+                      Crie seu próprio design!
+                    </span>
+                    {!settings.useSystemDynamicColor &&
+                      settings.presetId !== EDITORIAL_PRESET_ID && (
+                        <span
+                          style={{
+                            padding: '1px 8px',
+                            borderRadius: 999,
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            backgroundColor: tokens.primary,
+                            color: tokens.onPrimary,
+                          }}
+                        >
+                          {savedPresets.find((p) => p.id === settings.presetId)?.name ??
+                            settings.seedHex}
+                        </span>
+                      )}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '0.77rem',
+                      opacity: 0.84,
+                      marginTop: 2,
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    Motor Monet completo: extraia cores de uma imagem ou personalize cada detalhe
+                  </div>
+                </div>
+              </div>
+              <ChevronRight size={20} style={{ flexShrink: 0, opacity: 0.78 }} />
+            </div>
+          </button>
+        </div>
 
         <ExpressiveSegmentedCard
           index={0}
-          total={isMaterialYou ? 2 : 1}
-          style={{ padding: isMaterialYou ? '18px 20px' : '22px 24px' }}
+          total={isMaterialYou ? 3 : 2}
+          style={{ padding: 'clamp(14px, 3.5vw, 20px) clamp(12px, 3vw, 20px)' }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <IconShapeContainer size={42}>
-                <Palette size={18} />
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              marginBottom: 14,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <IconShapeContainer size={38}>
+                <Palette size={17} />
               </IconShapeContainer>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: '1rem' }}>
-                  Cor Automática do Curso ({detectedClassCode ?? 'CTI'})
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 800, fontSize: '0.96rem' }}>
+                  Meus designs e padrão
                 </div>
-                <div style={{ fontSize: '0.8rem', color: tokens.onSurfaceVariant }}>
-                  Adapta a cor de destaque automaticamente ao seu curso (Informática, Eletrônica ou Mecânica).
+                <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant }}>
+                  Use o Padrão, gere um aleatório ou escolha um dos seus presets salvos.
                 </div>
               </div>
             </div>
-            <ExpressiveSwitch
-              checked={settings.autoCourseSeed}
-              onChange={(val) => {
-                if (val) {
-                  const preset = detectCoursePresetFromClassCode(detectedClassCode);
-                  updateSettings({
-                    autoCourseSeed: true,
-                    useSystemDynamicColor: false,
-                    presetId: preset.id,
-                    seedHex: preset.seedHex,
-                    paletteStyle: isMaterialYou ? 'expressive' : 'editorial',
-                  });
-                } else {
-                  updateSettings({
-                    autoCourseSeed: false,
-                    presetId: EDITORIAL_PRESET_ID,
-                    seedHex: EDITORIAL_SEED_HEX,
-                    paletteStyle: isMaterialYou ? 'expressive' : 'editorial',
-                  });
-                }
-              }}
-            />
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+              <div onClick={(e) => void handleQuickRandomPreset(e.currentTarget)}>
+                <EnhancedMorphButton
+                  size="sm"
+                  variant="tonal"
+                  disabled={randomizingPreset}
+                  icon={
+                    randomizingPreset ? (
+                      <MorphingShapeIndicator size={14} label="Gerando design aleatório" />
+                    ) : (
+                      <Shuffle size={14} />
+                    )
+                  }
+                >
+                  {randomizingPreset ? 'Gerando...' : 'Aleatório'}
+                </EnhancedMorphButton>
+              </div>
+              {hasUnsavedRandom && (
+                <EnhancedMorphButton
+                  size="sm"
+                  variant="filled"
+                  icon={<BookmarkPlus size={14} />}
+                  onClick={handleSaveCurrentRandom}
+                >
+                  Salvar
+                </EnhancedMorphButton>
+              )}
+              {savedPresets.length > 0 && (
+                <EnhancedMorphButton
+                  size="sm"
+                  variant="outlined"
+                  onClick={() => setPresetsModalOpen(true)}
+                >
+                  Gerenciar
+                </EnhancedMorphButton>
+              )}
+            </div>
           </div>
 
           <div
             style={{
-              fontSize: '0.74rem',
-              fontWeight: 600,
-              color: tokens.onSurfaceVariant,
-              marginBottom: 10,
-              textTransform: 'uppercase',
-              letterSpacing: '0.04em',
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(min(84px, 30%), 1fr))',
+              gap: 8,
+              alignItems: 'stretch',
             }}
           >
-            Temas e Cores de Destaque Predefinidos
-          </div>
+            {/* Fixed Default Editorial Preset */}
+            <div
+              style={{ minWidth: 0, display: 'flex' }}
+              onClick={(e) =>
+                runCircularThemeTransition(e.currentTarget, () =>
+                  updateSettings({
+                    presetId: EDITORIAL_PRESET_ID,
+                    seedHex: EDITORIAL_SEED_HEX,
+                    autoCourseSeed: false,
+                    useSystemDynamicColor: false,
+                    paletteStyle: 'editorial',
+                    contrastLevel: 0,
+                    monetChromaScale: 1,
+                    monetHueShift: 0,
+                    monetToneShift: 0,
+                    monetHarmonizeGrades: true,
+                  })
+                )
+              }
+            >
+              <ApertureThemeSwatch
+                fullWidth
+                primary={editorialPreview.primary}
+                secondary={editorialPreview.secondary}
+                tertiary={editorialPreview.tertiary}
+                selected={!settings.useSystemDynamicColor && settings.presetId === EDITORIAL_PRESET_ID}
+                label="Padrão"
+                sublabel="Editorial"
+                onClick={() => {}}
+              />
+            </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-            {APERTURE_PALETTE_PRESETS.map((preset) => {
+            {/* Up to 5 Saved User Presets */}
+            {savedPresets.slice(0, 5).map((preset) => {
               const isSelected =
                 !settings.useSystemDynamicColor && settings.presetId === preset.id;
-
+              const prev = savedPresetPreviews[preset.id];
               return (
-                <ApertureThemeSwatch
+                <div
                   key={preset.id}
-                  primary={preset.primaryPreview}
-                  secondary={preset.secondaryPreview}
-                  tertiary={preset.tertiaryPreview}
-                  selected={isSelected}
-                  label={preset.label}
-                  sublabel={preset.courseTag}
-                  onClick={() =>
-                    updateSettings({
-                      presetId: preset.id,
-                      seedHex: preset.seedHex,
-                      autoCourseSeed: false,
-                      useSystemDynamicColor: false,
-                      paletteStyle: isMaterialYou
-                        ? preset.isEditorial
-                          ? 'editorial'
-                          : 'expressive'
-                        : 'editorial',
-                    })
-                  }
-                />
+                  style={{ minWidth: 0, display: 'flex' }}
+                  onClick={(e) => applySavedPreset(preset, e.currentTarget)}
+                >
+                  <ApertureThemeSwatch
+                    fullWidth
+                    primary={prev?.primary ?? preset.seedHex}
+                    secondary={prev?.secondary ?? preset.seedHex}
+                    tertiary={prev?.tertiary ?? preset.seedHex}
+                    selected={isSelected}
+                    label={preset.name}
+                    sublabel={preset.seedHex}
+                    onClick={() => {}}
+                  />
+                </div>
               );
             })}
           </div>
+
+          {savedPresets.length > 5 && (
+            <div style={{ marginTop: 12 }}>
+              <EnhancedMorphButton
+                size="sm"
+                variant="tonal"
+                fullWidth
+                onClick={() => setPresetsModalOpen(true)}
+              >
+                Ver todos os presets salvos ({savedPresets.length})
+              </EnhancedMorphButton>
+            </div>
+          )}
         </ExpressiveSegmentedCard>
 
         {/* Profile Photo Shape Selector (available in all design systems; defaults to circle) */}
@@ -711,7 +1030,229 @@ export const AdaptiveStudioScreen: React.FC<{
             />
           </ExpressiveSegmentedCard>
         )}
+        </div>
       </section>
+      </FreezeThemeContext>
+
+      {monetStudioOpen && (
+        <MonetStudioPage onClose={() => setMonetStudioOpen(false)} />
+      )}
+
+      {presetsModalOpen && (
+        <ExpressiveModal
+          ariaLabel="Meus presets salvos"
+          maxWidth={480}
+          onClose={() => {
+            setPresetsModalOpen(false);
+            setEditingPresetId(null);
+          }}
+        >
+          {(close) => (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <ModalHeader
+                icon={<Palette size={20} />}
+                eyebrow={`${savedPresets.length} ${savedPresets.length === 1 ? 'preset salvo' : 'presets salvos'}`}
+                title="Meus designs"
+                onClose={() =>
+                  close(() => {
+                    setPresetsModalOpen(false);
+                    setEditingPresetId(null);
+                  })
+                }
+              />
+
+              {savedPresets.length === 0 ? (
+                <div
+                  style={{
+                    padding: '20px 14px',
+                    textAlign: 'center',
+                    borderRadius: 16,
+                    backgroundColor: tokens.surfaceContainer,
+                    color: tokens.onSurfaceVariant,
+                    fontSize: '0.84rem',
+                  }}
+                >
+                  Nenhum design salvo ainda. Use “Crie seu próprio design!” ou “Aleatório” para salvar seus favoritos.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {savedPresets.map((preset) => {
+                    const prev = savedPresetPreviews[preset.id];
+                    const isSelected =
+                      !settings.useSystemDynamicColor && settings.presetId === preset.id;
+                    const isEditing = editingPresetId === preset.id;
+
+                    return (
+                      <div
+                        key={preset.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          padding: '10px 12px',
+                          borderRadius: 16,
+                          backgroundColor: isSelected
+                            ? tokens.primaryContainer
+                            : tokens.surfaceContainer,
+                          color: isSelected ? tokens.onPrimaryContainer : tokens.onSurface,
+                          border: `1px solid ${isSelected ? tokens.primary : tokens.outlineVariant}`,
+                        }}
+                      >
+                        <div
+                          onClick={(e) => {
+                            if (!isEditing) applySavedPreset(preset, e.currentTarget);
+                          }}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 10,
+                            minWidth: 0,
+                            flex: 1,
+                            cursor: isEditing ? 'default' : 'pointer',
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 32,
+                              height: 32,
+                              borderRadius: 999,
+                              background: `conic-gradient(${prev?.primary ?? preset.seedHex} 0deg 180deg, ${prev?.secondary ?? preset.seedHex} 180deg 270deg, ${prev?.tertiary ?? preset.seedHex} 270deg 360deg)`,
+                              border: `1.5px solid ${tokens.outlineVariant}`,
+                              flexShrink: 0,
+                            }}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                maxLength={32}
+                                autoFocus
+                                value={editingPresetName}
+                                onChange={(e) => setEditingPresetName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    renameSavedMonetPreset(preset.id, editingPresetName);
+                                    setEditingPresetId(null);
+                                  } else if (e.key === 'Escape') {
+                                    setEditingPresetId(null);
+                                  }
+                                }}
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 8px',
+                                  borderRadius: 8,
+                                  border: `1px solid ${tokens.primary}`,
+                                  backgroundColor: tokens.surfaceContainerLowest,
+                                  color: tokens.onSurface,
+                                  fontSize: '0.84rem',
+                                  fontWeight: 700,
+                                  boxSizing: 'border-box',
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <div
+                                  style={{
+                                    fontWeight: 800,
+                                    fontSize: '0.88rem',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {preset.name}
+                                </div>
+                                <div style={{ fontSize: '0.72rem', opacity: 0.78 }}>
+                                  {preset.seedHex} • {preset.paletteStyle}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          {isEditing ? (
+                            <button
+                              type="button"
+                              aria-label="Salvar nome"
+                              onClick={() => {
+                                renameSavedMonetPreset(preset.id, editingPresetName);
+                                setEditingPresetId(null);
+                              }}
+                              style={{
+                                width: 32,
+                                height: 32,
+                                borderRadius: 999,
+                                border: 'none',
+                                backgroundColor: tokens.primary,
+                                color: tokens.onPrimary,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <Check size={15} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`Renomear ${preset.name}`}
+                              title="Renomear"
+                              onClick={() => {
+                                setEditingPresetId(preset.id);
+                                setEditingPresetName(preset.name);
+                              }}
+                              style={{
+                                width: 32,
+                                height: 32,
+                                borderRadius: 999,
+                                border: 'none',
+                                backgroundColor: tokens.surfaceContainerHigh,
+                                color: tokens.onSurface,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`Apagar ${preset.name}`}
+                            title="Apagar"
+                            onClick={() => {
+                              deleteSavedMonetPreset(preset.id);
+                              if (editingPresetId === preset.id) setEditingPresetId(null);
+                            }}
+                            style={{
+                              width: 32,
+                              height: 32,
+                              borderRadius: 999,
+                              border: 'none',
+                              backgroundColor: tokens.errorContainer,
+                              color: tokens.onErrorContainer,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </ExpressiveModal>
+      )}
     </div>
   );
 };

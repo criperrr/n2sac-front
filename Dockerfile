@@ -9,6 +9,10 @@ RUN npm ci
 COPY index.html tsconfig.json vite.config.ts capacitor.config.ts ./
 COPY public/ ./public/
 COPY src/ ./src/
+ARG VITE_BUILD_ID=""
+ARG VITE_GIPHY_API_KEY=""
+ENV VITE_BUILD_ID=${VITE_BUILD_ID}
+ENV VITE_GIPHY_API_KEY=${VITE_GIPHY_API_KEY}
 RUN npm run build
 
 FROM nginx:1.27-alpine AS runtime

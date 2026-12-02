@@ -22,6 +22,7 @@ import {
 import {
   deleteClassroomAnnouncement,
   fetchMyClassroomOverview,
+  fetchDevAnnouncementUnreadCount,
   markAnnouncementRead,
   NsacApiClientError,
   setAnnouncementReaction,
@@ -80,16 +81,24 @@ export const TurmaScreen: React.FC<{
   refreshSignal: number;
   initialOpenChannel?: ClassroomChannelKind | null;
   onConsumedInitialChannel?: () => void;
+  initialAnnouncementChannel?: 'turma' | 'dev' | null;
+  onConsumedInitialAnnouncementChannel?: () => void;
   highlightAnnouncementId?: number | null;
   onConsumedHighlightAnnouncement?: () => void;
+  highlightDevAnnouncementId?: number | null;
+  onConsumedHighlightDevAnnouncement?: () => void;
   onRefreshingChange?: (busy: boolean) => void;
 }> = ({
   token,
   refreshSignal,
   initialOpenChannel = null,
   onConsumedInitialChannel,
+  initialAnnouncementChannel = null,
+  onConsumedInitialAnnouncementChannel,
   highlightAnnouncementId = null,
   onConsumedHighlightAnnouncement,
+  highlightDevAnnouncementId = null,
+  onConsumedHighlightDevAnnouncement,
   onRefreshingChange,
 }) => {
   const { tokens, isMaterialYou, settings } = useM3Theme();
@@ -121,8 +130,12 @@ export const TurmaScreen: React.FC<{
     async (silent = false) => {
       if (!silent) onRefreshingChange?.(true);
       try {
-        const data = await fetchMyClassroomOverview(token);
+        const [data, devUnread] = await Promise.all([
+          fetchMyClassroomOverview(token),
+          fetchDevAnnouncementUnreadCount(token).catch(() => null),
+        ]);
         setOverview(data);
+        if (devUnread !== null) setDevUnreadCount(devUnread);
         saveCachedClassroomOverview(token, data);
         setError(null);
       } catch (err) {
@@ -140,6 +153,13 @@ export const TurmaScreen: React.FC<{
   useEffect(() => {
     void load(Boolean(initialOverview) && refreshSignal === 0);
   }, [load, refreshSignal, initialOverview]);
+
+  useEffect(() => {
+    if (initialAnnouncementChannel) {
+      setAnnouncementChannel(initialAnnouncementChannel);
+      onConsumedInitialAnnouncementChannel?.();
+    }
+  }, [initialAnnouncementChannel, onConsumedInitialAnnouncementChannel]);
 
   // Open chat directly when triggered by a push notification tap
   useEffect(() => {
@@ -299,35 +319,56 @@ export const TurmaScreen: React.FC<{
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 16 : 12 }}>
-      {/* Top Channel Selector: Anúncios da Turma (default) vs Desenvolvimento */}
+      {/* Top Channel Selector: Anúncios da Turma (default) vs Desenvolvimento with Sliding M3 Pill */}
       <div
         role="tablist"
         aria-label="Canal de anúncios"
+        data-no-size-morph
         style={{
+          position: 'relative',
           display: 'grid',
           gridTemplateColumns: '1fr 1fr',
           gap: 6,
           padding: 4,
           borderRadius: 999,
           backgroundColor: tokens.surfaceContainer,
-          border: `1px solid ${tokens.outlineVariant}66`,
+          border: `1px solid ${tokens.outlineVariant}`,
         }}
       >
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            top: 4,
+            bottom: 4,
+            left: 4,
+            width: 'calc(50% - 7px)',
+            borderRadius: 999,
+            backgroundColor: tokens.primary,
+            transform: announcementChannel === 'dev' ? 'translateX(calc(100% + 6px))' : 'translateX(0)',
+            transition:
+              'transform var(--m3-spring-fast-spatial-duration, 350ms) var(--m3-spring-fast-spatial, cubic-bezier(0.2, 0.9, 0.25, 1))',
+            pointerEvents: 'none',
+            zIndex: 0,
+          }}
+        />
         <button
           type="button"
           role="tab"
           aria-selected={announcementChannel === 'turma'}
           onClick={() => setAnnouncementChannel('turma')}
           style={{
+            position: 'relative',
+            zIndex: 1,
             padding: '9px 14px',
             borderRadius: 999,
             border: 'none',
             cursor: 'pointer',
             fontWeight: 700,
             fontSize: '0.84rem',
-            backgroundColor: announcementChannel === 'turma' ? tokens.primary : 'transparent',
+            backgroundColor: 'transparent',
             color: announcementChannel === 'turma' ? tokens.onPrimary : tokens.onSurfaceVariant,
-            transition: 'all 160ms ease',
+            transition: 'color 200ms ease',
           }}
         >
           Anúncios da Turma
@@ -338,6 +379,8 @@ export const TurmaScreen: React.FC<{
           aria-selected={announcementChannel === 'dev'}
           onClick={() => setAnnouncementChannel('dev')}
           style={{
+            position: 'relative',
+            zIndex: 1,
             display: 'inline-flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -348,14 +391,16 @@ export const TurmaScreen: React.FC<{
             cursor: 'pointer',
             fontWeight: 700,
             fontSize: '0.84rem',
-            backgroundColor: announcementChannel === 'dev' ? tokens.primary : 'transparent',
+            backgroundColor: 'transparent',
             color: announcementChannel === 'dev' ? tokens.onPrimary : tokens.onSurfaceVariant,
-            transition: 'all 160ms ease',
+            transition: 'color 200ms ease',
           }}
         >
           Desenvolvimento
           {devUnreadCount > 0 && announcementChannel !== 'dev' && (
             <span
+              key={devUnreadCount}
+              className="dev-list-item-in"
               style={{
                 padding: '1px 7px',
                 borderRadius: 999,
@@ -372,13 +417,21 @@ export const TurmaScreen: React.FC<{
       </div>
 
       {announcementChannel === 'dev' ? (
-        <DevAnnouncementsPanel
-          token={token}
-          refreshSignal={refreshSignal}
-          onUnreadCountChange={setDevUnreadCount}
-        />
+        <div key="channel-dev" className="m3-page-axis-x-forward">
+          <DevAnnouncementsPanel
+            token={token}
+            refreshSignal={refreshSignal}
+            highlightAnnouncementId={highlightDevAnnouncementId}
+            onConsumedHighlightAnnouncement={onConsumedHighlightDevAnnouncement}
+            onUnreadCountChange={setDevUnreadCount}
+          />
+        </div>
       ) : (
-        <>
+        <div
+          key="channel-turma"
+          className="m3-page-axis-x-backward"
+          style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 16 : 12 }}
+        >
       {/* 1. ROOM HERO CARD (Banner + Room Avatar + Representatives) */}
       <section
         style={{
@@ -1390,7 +1443,7 @@ export const TurmaScreen: React.FC<{
       {showTransparency && (
         <TurmaTransparencyModal onClose={() => setShowTransparency(false)} />
       )}
-        </>
+        </div>
       )}
     </div>
   );

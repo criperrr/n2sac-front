@@ -521,13 +521,142 @@ export async function deleteAccountFcmToken(
   return { cleared: true };
 }
 
+export interface WebPushConfigResponse {
+  enabled: boolean;
+  vapid_public_key: string | null;
+}
+
+export interface WebPushSubscriptionSummary {
+  id: number;
+  endpoint_hash: string;
+  device_label: string;
+  browser_family: string;
+  is_mobile: boolean;
+  is_standalone: boolean;
+  supports_declarative: boolean;
+  updated_at: string;
+  last_success_at: string | null;
+}
+
+export interface UpsertWebPushSubscriptionPayload {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  device_label: string;
+  browser_family: string;
+  is_mobile: boolean;
+  is_standalone: boolean;
+  supports_declarative: boolean;
+}
+
+export interface TestWebPushResponse {
+  delivered: number;
+  gone_removed: number;
+  failed: number;
+  results: Array<{
+    id: number;
+    device_label: string;
+    outcome: string;
+    status: number;
+    detail?: string;
+  }>;
+}
+
+export async function fetchWebPushConfig(token: string): Promise<WebPushConfigResponse> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/account/web-push/config`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<WebPushConfigResponse>;
+  return env.data;
+}
+
+export async function fetchWebPushSubscriptions(
+  token: string
+): Promise<{ subscriptions: WebPushSubscriptionSummary[] }> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/account/web-push/subscriptions`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{ subscriptions: WebPushSubscriptionSummary[] }>;
+  return env.data;
+}
+
+export async function upsertWebPushSubscription(
+  token: string,
+  payload: UpsertWebPushSubscriptionPayload
+): Promise<{ subscription: WebPushSubscriptionSummary; total_count: number }> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/account/web-push/subscriptions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{
+    subscription: WebPushSubscriptionSummary;
+    total_count: number;
+  }>;
+  return env.data;
+}
+
+export async function deleteWebPushSubscription(
+  token: string,
+  body: { endpoint?: string; id?: number }
+): Promise<{ deleted: boolean; remaining_count: number }> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/account/web-push/subscriptions`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{
+    deleted: boolean;
+    remaining_count: number;
+  }>;
+  return env.data;
+}
+
+export async function sendWebPushTest(
+  token: string,
+  endpoint?: string
+): Promise<TestWebPushResponse> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/account/web-push/test`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(endpoint ? { endpoint } : {}),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<TestWebPushResponse>;
+  return env.data;
+}
+
 export interface UserProfileData {
   account_id: number;
   first_name: string;
   display_name: string | null;
   bio: string | null;
+  accent_hex?: string | null;
   avatar_data_url: string | null;
   banner_data_url: string | null;
+  tags?: import('./types').AccountTagBadge[];
   /** Active community-moderation restrictions (absent on older servers). */
   restrictions?: ModerationRestriction[];
   /** Official full name cryptographically verified via Google (@unesp.br). */
@@ -671,6 +800,7 @@ export async function updateUserProfile(
   payload: {
     display_name?: string | null;
     bio?: string | null;
+    accent_hex?: string | null;
     avatar_data_url?: string | null;
     banner_data_url?: string | null;
   }
@@ -1273,6 +1403,34 @@ export async function fetchPublicProfile(token: string, accountId: number): Prom
   return env.data;
 }
 
+export async function fetchProfileFollowers(
+  token: string,
+  accountId: number
+): Promise<import('./types').SocialUserSummary[]> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/profiles/${accountId}/followers`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{ users: import('./types').SocialUserSummary[] }>;
+  return env.data.users;
+}
+
+export async function fetchProfileFollowing(
+  token: string,
+  accountId: number
+): Promise<import('./types').SocialUserSummary[]> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/profiles/${accountId}/following`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{ users: import('./types').SocialUserSummary[] }>;
+  return env.data.users;
+}
+
 /**
  * Profile images need the bearer token, so `<img src>` can't load them directly: they are fetched
  * once, persisted in the browser Cache API (`n2sac-media-v1`, keyed by versioned URL), kept as
@@ -1392,10 +1550,17 @@ export async function searchStudents(
   return env.data;
 }
 
-/** Account-wide exposure: "be found in search" and invisible mode. */
+/** Account-wide exposure: search, invisible mode, public profile, avatar, and follower/following list visibility. */
 export async function updatePrivacy(
   token: string,
-  payload: { discoverable?: boolean; invisible?: boolean }
+  payload: {
+    discoverable?: boolean;
+    invisible?: boolean;
+    public_profile?: boolean;
+    show_avatar?: boolean;
+    show_followers_list?: boolean;
+    show_following_list?: boolean;
+  }
 ): Promise<RankingPreferences> {
   const base = getApiBaseUrl();
   const res = await fetch(`${base}/api/v1/account/privacy`, {
@@ -1639,6 +1804,43 @@ export async function fetchMyFeedback(
   return env.data;
 }
 
+export async function fetchSurveyStatus(
+  token: string,
+  surveyId: string
+): Promise<import('./types').SurveyStatusPayload> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/surveys/${encodeURIComponent(surveyId)}/status`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<
+    import('./types').SurveyStatusPayload
+  >;
+  return env.data;
+}
+
+export async function submitSurveyResponse(
+  token: string,
+  surveyId: string,
+  payload: import('./types').SubmitSurveyPayload
+): Promise<import('./types').SurveyStatusPayload> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/surveys/${encodeURIComponent(surveyId)}/respond`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<
+    import('./types').SurveyStatusPayload
+  >;
+  return env.data;
+}
+
 // ---------------------------------------------------------------------------
 // Notification Preferences & Class Rooms (Announcements, Chat, Off-Topic, Election)
 // ---------------------------------------------------------------------------
@@ -1661,7 +1863,10 @@ export async function updateNotificationPreferences(
   patch: Partial<{
     grades_enabled: boolean;
     announcements_enabled: boolean;
+    dev_announcements_enabled: boolean;
     social_enabled: boolean;
+    social_messages_enabled: boolean;
+    social_follows_enabled: boolean;
     room_chat_mode: import('./types').RoomChatNotificationMode;
     room_offtopic_mode: import('./types').RoomChatNotificationMode;
   }>
@@ -1822,6 +2027,16 @@ export async function markAnnouncementRead(token: string, id: number): Promise<n
   return env.data.read_count;
 }
 
+export async function fetchDevAnnouncementUnreadCount(token: string): Promise<number> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/dev-announcements/unread-count`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{ unread_count: number }>;
+  return env.data.unread_count;
+}
+
 export async function fetchDevAnnouncements(
   token: string,
   limit = 50
@@ -1841,6 +2056,8 @@ export async function createDevAnnouncement(
     title: string;
     body: string;
     tag?: string;
+    version_tag?: string | null;
+    highlights?: string[];
     pinned?: boolean;
     send_push?: boolean;
     image_data_url?: string | null;
@@ -1850,6 +2067,35 @@ export async function createDevAnnouncement(
   const base = getApiBaseUrl();
   const res = await fetch(`${base}/api/v1/dev-announcements`, {
     method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<import('./types').DevAnnouncementItem>;
+  return env.data;
+}
+
+export async function updateDevAnnouncement(
+  token: string,
+  id: number,
+  payload: {
+    title?: string;
+    body?: string;
+    tag?: string;
+    version_tag?: string | null;
+    clear_version_tag?: boolean;
+    highlights?: string[];
+    pinned?: boolean;
+    image_data_url?: string | null;
+    remove_image?: boolean;
+  }
+): Promise<import('./types').DevAnnouncementItem> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/dev-announcements/${id}`, {
+    method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
@@ -1939,7 +2185,8 @@ export async function fetchDevAnnouncementComments(
 export async function createDevAnnouncementComment(
   token: string,
   id: number,
-  body: string
+  body: string,
+  replyToCommentId?: number | null
 ): Promise<import('./types').DevAnnouncementComment> {
   const base = getApiBaseUrl();
   const res = await fetch(`${base}/api/v1/dev-announcements/${id}/comments`, {
@@ -1948,10 +2195,27 @@ export async function createDevAnnouncementComment(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ body }),
+    body: JSON.stringify({
+      body,
+      ...(replyToCommentId ? { reply_to_comment_id: replyToCommentId } : {}),
+    }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   const env = (await res.json()) as ApiSuccessEnvelope<import('./types').DevAnnouncementComment>;
+  return env.data;
+}
+
+export async function toggleDevAnnouncementCommentPin(
+  token: string,
+  commentId: number
+): Promise<{ id: number; pinned: boolean }> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}/api/v1/dev-announcements/comments/${commentId}/pin`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  const env = (await res.json()) as ApiSuccessEnvelope<{ id: number; pinned: boolean }>;
   return env.data;
 }
 

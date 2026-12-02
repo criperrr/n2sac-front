@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Ban,
   Check,
+  ChevronRight,
   Clock,
   Crown,
   Handshake,
@@ -18,9 +20,16 @@ import {
 } from 'lucide-react';
 import { consumePendingSocialPushOpen, type SocialPushEventDetail } from '../../notifications/pushService';
 import {
+  trackFeatureUsage,
+  trackNotificationOpen,
+  trackNotificationReceived,
+} from '../../telemetry/usageTelemetry';
+import {
   acceptFollowRequest,
   blockStudent,
   declineFollowRequest,
+  fetchProfileFollowers,
+  fetchProfileFollowing,
   fetchPublicProfile,
   followStudent,
   loadCachedUserProfile,
@@ -28,7 +37,7 @@ import {
   unblockStudent,
   unfollowStudent,
 } from '../../api/nsacClient';
-import type { PublicProfile, RelationshipStatus } from '../../api/types';
+import type { PublicProfile, RelationshipStatus, SocialUserSummary } from '../../api/types';
 import { useM3Theme } from '../../theme/ThemeContext';
 import { ExpressiveModal, MetricTile, ModalIconButton } from '../expressive/ExpressiveModal';
 import { EnhancedMorphButton, RevealNumber } from '../expressive/ExpressivePrimitives';
@@ -40,6 +49,7 @@ import {
   type FriendshipCelebrationTarget,
 } from '../social/FriendshipCelebration';
 import { ProfileAvatar, useProfileImage } from './ProfileAvatar';
+import { GoogleVerifiedTag } from './BrandIcons';
 import { ProfileConnectionsStrip } from './ProfileConnectionsStrip';
 import { ReportSheet } from './ReportSheet';
 
@@ -102,10 +112,16 @@ export const ProfileViewerProvider: React.FC<{
   const bumpSocialRevision = useCallback(() => setSocialRevision((n) => n + 1), []);
   const showNotice = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
   const openProfile = useCallback(
-    (preview: ProfilePreview, originEl: HTMLElement | null = null) => setOpen({ preview, origin: originEl }),
+    (preview: ProfilePreview, originEl: HTMLElement | null = null) => {
+      trackFeatureUsage('profile_viewer_open');
+      setOpen({ preview, origin: originEl });
+    },
     []
   );
-  const openChat = useCallback((peer: ChatPeerTarget) => setChatPeer(peer), []);
+  const openChat = useCallback((peer: ChatPeerTarget) => {
+    trackFeatureUsage('direct_chat_open');
+    setChatPeer(peer);
+  }, []);
   const celebrateFriendship = useCallback((friend: FriendshipCelebrationTarget) => {
     setCelebration(friend);
   }, []);
@@ -116,6 +132,7 @@ export const ProfileViewerProvider: React.FC<{
     const onPush = (ev: Event) => {
       const detail = (ev as CustomEvent<SocialPushEventDetail>).detail;
       if (!detail) return;
+      trackNotificationReceived(`social_${detail.kind}`);
       bumpSocialRevision();
       const sameChatOpen = detail.kind === 'chat_message' && detail.actorId !== null && chatPeer?.accountId === detail.actorId;
       if (!sameChatOpen) {
@@ -123,8 +140,9 @@ export const ProfileViewerProvider: React.FC<{
         showNotice(msg);
       }
     };
-    const handleSocialPushOpen = (detail: SocialPushEventDetail) => {
+    const handleSocialPushOpen = (detail: SocialPushEventDetail, isColdLaunch = false) => {
       if (!detail || !detail.actorId) return;
+      trackNotificationOpen(`social_${detail.kind}`, isColdLaunch);
       bumpSocialRevision();
       if (detail.kind === 'chat_message') {
         openChat({
@@ -142,11 +160,11 @@ export const ProfileViewerProvider: React.FC<{
     };
     const onPushOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<SocialPushEventDetail>).detail;
-      if (detail) handleSocialPushOpen(detail);
+      if (detail) handleSocialPushOpen(detail, false);
     };
     const pendingSocial = consumePendingSocialPushOpen();
     if (pendingSocial) {
-      handleSocialPushOpen(pendingSocial);
+      handleSocialPushOpen(pendingSocial, true);
     }
     const onManualSocialRefresh = () => {
       bumpSocialRevision();
@@ -273,12 +291,36 @@ const ProfileSheet: React.FC<{
   onPrivate: () => void;
 }> = ({ token, preview, close, onPrivate }) => {
   const { tokens, isMaterialYou } = useM3Theme();
-  const { openChat, celebrateFriendship, bumpSocialRevision, showNotice } = useProfileViewer();
+  const { openProfile, openChat, celebrateFriendship, bumpSocialRevision, showNotice } = useProfileViewer();
   const [profile, setProfile] = useState<PublicProfile | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'private' | 'error'>('loading');
   const [socialBusy, setSocialBusy] = useState(false);
   const [confirmBlock, setConfirmBlock] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+  const [followListTab, setFollowListTab] = useState<'followers' | 'following' | null>(null);
+  const [followListUsers, setFollowListUsers] = useState<SocialUserSummary[]>([]);
+  const [followListLoading, setFollowListLoading] = useState(false);
+  const [followListError, setFollowListError] = useState<string | null>(null);
+
+  const openFollowList = async (kind: 'followers' | 'following') => {
+    setFollowListTab(kind);
+    setFollowListLoading(true);
+    setFollowListError(null);
+    setFollowListUsers([]);
+    try {
+      const list =
+        kind === 'followers'
+          ? await fetchProfileFollowers(token, preview.accountId)
+          : await fetchProfileFollowing(token, preview.accountId);
+      setFollowListUsers(list);
+    } catch (err) {
+      setFollowListError(
+        err instanceof NsacApiClientError ? err.message : 'Não foi possível carregar a lista.'
+      );
+    } finally {
+      setFollowListLoading(false);
+    }
+  };
 
   const loadProfile = useCallback(async () => {
     setState('loading');
@@ -294,6 +336,9 @@ const ProfileSheet: React.FC<{
   useEffect(() => {
     let cancelled = false;
     setState('loading');
+    setFollowListTab(null);
+    setFollowListUsers([]);
+    setFollowListError(null);
     fetchPublicProfile(token, preview.accountId)
       .then((p) => {
         if (cancelled) return;
@@ -435,6 +480,160 @@ const ProfileSheet: React.FC<{
     }
   };
 
+  const profileAccent = profile?.accent_hex ?? null;
+  const canViewFollowers = profile ? (profile.can_view_followers ?? true) : false;
+  const canViewFollowing = profile ? (profile.can_view_following ?? true) : false;
+
+  if (followListTab !== null) {
+    return (
+      <div key={`fl-${followListTab}`} className="m3-page-axis-x-forward" style={{ margin: '-4px -4px 0' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            paddingBottom: 12,
+            marginBottom: 12,
+            borderBottom: `1px solid ${tokens.outlineVariant}`,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <ModalIconButton label="Voltar ao perfil" onClick={() => setFollowListTab(null)}>
+              <ArrowLeft size={17} />
+            </ModalIconButton>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 800, fontSize: '1rem', color: tokens.onSurface }}>
+                {followListTab === 'followers' ? 'Seguidores' : 'Seguindo'}
+              </div>
+              <div
+                style={{
+                  fontSize: '0.75rem',
+                  color: tokens.onSurfaceVariant,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {label}
+              </div>
+            </div>
+          </div>
+          <ModalIconButton label="Fechar" onClick={() => close()}>
+            <X size={17} />
+          </ModalIconButton>
+        </div>
+
+        {followListLoading ? (
+          <div style={{ display: 'flex', justifyContent: 'center', padding: 28 }}>
+            <MorphingShapeIndicator size={28} label="Carregando lista" />
+          </div>
+        ) : followListError ? (
+          <div
+            style={{
+              padding: 16,
+              borderRadius: 14,
+              backgroundColor: tokens.errorContainer,
+              color: tokens.onErrorContainer,
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              textAlign: 'center',
+            }}
+          >
+            {followListError}
+          </div>
+        ) : followListUsers.length === 0 ? (
+          <div
+            style={{
+              padding: 24,
+              borderRadius: 16,
+              backgroundColor: tokens.surfaceContainer,
+              color: tokens.onSurfaceVariant,
+              fontSize: '0.84rem',
+              textAlign: 'center',
+            }}
+          >
+            {followListTab === 'followers'
+              ? 'Nenhum seguidor visível ainda.'
+              : 'Não segue ninguém visível ainda.'}
+          </div>
+        ) : (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              maxHeight: '58dvh',
+              overflowY: 'auto',
+              paddingRight: 2,
+            }}
+          >
+            {followListUsers.map((u, idx) => (
+              <button
+                key={u.account_id}
+                type="button"
+                className="dev-list-item-in dev-pill-press"
+                disabled={!u.has_public_profile}
+                onClick={() => {
+                  if (!u.has_public_profile) return;
+                  openProfile({
+                    accountId: u.account_id,
+                    label: u.display_label,
+                    avatarUrl: u.avatar_url,
+                    classCode: u.class_code,
+                  });
+                }}
+                style={{
+                  animationDelay: `${Math.min(idx * 20, 180)}ms`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '9px 11px',
+                  borderRadius: isMaterialYou ? 16 : 12,
+                  border: `1px solid ${tokens.outlineVariant}`,
+                  backgroundColor: tokens.surfaceContainerHigh,
+                  color: tokens.onSurface,
+                  cursor: u.has_public_profile ? 'pointer' : 'default',
+                  textAlign: 'left',
+                  width: '100%',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <ProfileAvatar name={u.display_label} image={u.avatar_url} size={38} />
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '0.88rem',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {u.display_label}
+                    </div>
+                    <div style={{ fontSize: '0.73rem', color: tokens.onSurfaceVariant }}>
+                      {u.class_code}
+                      {u.is_friend
+                        ? ' • Amigos'
+                        : u.outgoing === 'accepted'
+                          ? ' • Seguindo'
+                          : u.outgoing === 'pending'
+                            ? ' • Solicitado'
+                            : ''}
+                    </div>
+                  </div>
+                </div>
+                {u.has_public_profile && <ChevronRight size={16} color={tokens.onSurfaceVariant} />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div style={{ margin: '-4px -4px 0' }}>
       {/* Banner with the avatar overlapping its bottom edge */}
@@ -444,7 +643,10 @@ const ProfileSheet: React.FC<{
           height: BANNER_HEIGHT,
           flexShrink: 0,
           borderRadius: isMaterialYou ? 24 : 12,
-          background: `linear-gradient(135deg, ${tokens.primaryContainer}, ${tokens.tertiaryContainer})`,
+          background: profileAccent
+            ? `linear-gradient(135deg, ${profileAccent}cc, ${profileAccent}44)`
+            : `linear-gradient(135deg, ${tokens.primaryContainer}, ${tokens.tertiaryContainer})`,
+          border: profileAccent ? `1px solid ${profileAccent}66` : undefined,
         }}
       >
         {/* Clipped layer: image + loading veil (the avatar below overflows the banner on purpose). */}
@@ -564,6 +766,26 @@ const ProfileSheet: React.FC<{
               Amigos
             </span>
           )}
+          {profile?.official_name_verified && (
+            <GoogleVerifiedTag officialName={profile.official_name} />
+          )}
+          {(profile?.tags ?? []).map((tg) => (
+            <span
+              key={tg.slug}
+              title={tg.description}
+              style={{
+                padding: '2px 8px',
+                borderRadius: 999,
+                fontSize: '0.7rem',
+                fontWeight: 800,
+                backgroundColor: `${tg.color_hex}22`,
+                color: tg.color_hex,
+                border: `1px solid ${tg.color_hex}55`,
+              }}
+            >
+              {tg.label}
+            </span>
+          ))}
         </div>
 
         {state === 'ready' && profile?.official_name && (
@@ -585,7 +807,12 @@ const ProfileSheet: React.FC<{
 
         {state === 'ready' && profile && (
           <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-            <span
+            <button
+              type="button"
+              disabled={!canViewFollowers}
+              className={canViewFollowers ? 'dev-pill-press' : undefined}
+              onClick={() => canViewFollowers && void openFollowList('followers')}
+              title={canViewFollowers ? 'Ver lista de seguidores' : 'Lista oculta pelo usuário'}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -593,18 +820,31 @@ const ProfileSheet: React.FC<{
                 padding: '6px 12px',
                 borderRadius: isMaterialYou ? 999 : 10,
                 backgroundColor: tokens.surfaceContainerHigh,
-                border: `1px solid ${tokens.outlineVariant}`,
+                border: `1px solid ${
+                  canViewFollowers && profileAccent ? `${profileAccent}55` : tokens.outlineVariant
+                }`,
                 fontSize: '0.8rem',
                 color: tokens.onSurfaceVariant,
+                cursor: canViewFollowers ? 'pointer' : 'default',
               }}
             >
-              <Users size={13} color={tokens.primary} />
+              <Users size={13} color={profileAccent ?? tokens.primary} />
               <strong style={{ color: tokens.onSurface, fontWeight: 800 }}>
                 {profile.followers_count ?? 0}
               </strong>
               {(profile.followers_count ?? 0) === 1 ? 'seguidor' : 'seguidores'}
-            </span>
-            <span
+              {canViewFollowers ? (
+                <ChevronRight size={13} style={{ opacity: 0.7 }} />
+              ) : (
+                <Lock size={11} style={{ opacity: 0.6 }} />
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={!canViewFollowing}
+              className={canViewFollowing ? 'dev-pill-press' : undefined}
+              onClick={() => canViewFollowing && void openFollowList('following')}
+              title={canViewFollowing ? 'Ver quem esta pessoa segue' : 'Lista oculta pelo usuário'}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -612,17 +852,25 @@ const ProfileSheet: React.FC<{
                 padding: '6px 12px',
                 borderRadius: isMaterialYou ? 999 : 10,
                 backgroundColor: tokens.surfaceContainerHigh,
-                border: `1px solid ${tokens.outlineVariant}`,
+                border: `1px solid ${
+                  canViewFollowing && profileAccent ? `${profileAccent}55` : tokens.outlineVariant
+                }`,
                 fontSize: '0.8rem',
                 color: tokens.onSurfaceVariant,
+                cursor: canViewFollowing ? 'pointer' : 'default',
               }}
             >
-              <UserCheck size={13} color={tokens.tertiary} />
+              <UserCheck size={13} color={profileAccent ?? tokens.tertiary} />
               <strong style={{ color: tokens.onSurface, fontWeight: 800 }}>
                 {profile.following_count ?? 0}
               </strong>
               seguindo
-            </span>
+              {canViewFollowing ? (
+                <ChevronRight size={13} style={{ opacity: 0.7 }} />
+              ) : (
+                <Lock size={11} style={{ opacity: 0.6 }} />
+              )}
+            </button>
           </div>
         )}
 

@@ -395,11 +395,20 @@ export const ExpressiveSegmentedCard: React.FC<{
     error: tokens.onErrorContainer,
   };
 
+  const variantGlassBorder: Record<typeof variant, string> = {
+    default: tokens.outlineVariant,
+    bright: tokens.outlineVariant,
+    primary: `${tokens.primary}44`,
+    secondary: `${tokens.secondary}44`,
+    tertiary: `${tokens.tertiary}44`,
+    error: `${tokens.error}44`,
+  };
+
   const borderColor = selected
     ? tokens.primary
     : isHovered && onClick
       ? tokens.outline
-      : tokens.outlineVariant;
+      : variantGlassBorder[variant];
 
   return (
     <div
@@ -589,14 +598,17 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
   onChange,
   scrollable = true,
   wrap = false,
+  size = 'default',
 }: {
   options: ButtonGroupOption<T>[];
   value: T;
   onChange: (val: T) => void;
   scrollable?: boolean;
   wrap?: boolean;
+  size?: 'default' | 'compact';
 }) {
   const { isMaterialYou, tokens } = useM3Theme();
+  const compact = size === 'compact';
 
   if (wrap || !isMaterialYou) {
     return (
@@ -606,10 +618,11 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
           display: 'flex',
           flexWrap: wrap ? 'wrap' : 'nowrap',
           alignItems: 'center',
-          gap: 6,
+          gap: compact ? 5 : 6,
           overflowX: !wrap && scrollable ? 'auto' : 'visible',
-          padding: '2px 0',
+          padding: compact ? '1px 0' : '2px 0',
           scrollbarWidth: 'none',
+          WebkitOverflowScrolling: 'touch',
           maxWidth: '100%',
         }}
       >
@@ -625,10 +638,10 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: 6,
-                height: isMaterialYou ? 36 : 34,
-                padding: '0 13px',
-                borderRadius: isMaterialYou ? 999 : 12,
+                gap: compact ? 4 : 6,
+                height: compact ? (isMaterialYou ? 30 : 28) : isMaterialYou ? 36 : 34,
+                padding: compact ? '0 10px' : '0 13px',
+                borderRadius: isMaterialYou ? 999 : compact ? 10 : 12,
                 backgroundColor: selected
                   ? tokens.primary
                   : isMaterialYou
@@ -640,7 +653,7 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
                   ? 'Outfit, sans-serif'
                   : 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
                 fontWeight: selected ? 600 : 500,
-                fontSize: '0.8rem',
+                fontSize: compact ? '0.75rem' : '0.8rem',
                 whiteSpace: 'nowrap',
                 cursor: 'pointer',
                 transition: 'all 150ms cubic-bezier(0.16, 1, 0.3, 1)',
@@ -651,9 +664,9 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
               {opt.badge !== undefined && (
                 <span
                   style={{
-                    padding: '1px 7px',
+                    padding: compact ? '0 5px' : '1px 7px',
                     borderRadius: 999,
-                    fontSize: '0.7rem',
+                    fontSize: compact ? '0.66rem' : '0.7rem',
                     fontWeight: 600,
                     backgroundColor: selected ? tokens.onPrimary : tokens.surfaceContainerHighest,
                     color: selected ? tokens.primary : tokens.onSurface,
@@ -675,10 +688,12 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
       style={{
         display: 'flex',
         alignItems: 'center',
-        gap: 4,
+        gap: compact ? 3 : 4,
         overflowX: scrollable ? 'auto' : 'visible',
-        padding: '4px 2px',
+        padding: compact ? '2px 0' : '4px 2px',
         scrollbarWidth: 'none',
+        WebkitOverflowScrolling: 'touch',
+        maxWidth: '100%',
       }}
     >
       {options.map((opt, idx) => (
@@ -691,6 +706,7 @@ export function EnhancedConnectedButtonGroup<T extends string | number>({
           badge={opt.badge}
           icon={opt.icon}
           scrollable={scrollable}
+          compact={compact}
           onClick={() => onChange(opt.value)}
         />
       ))}
@@ -706,23 +722,25 @@ const ConnectedSegmentButton: React.FC<{
   badge?: string | number;
   icon?: React.ReactNode;
   scrollable: boolean;
+  compact?: boolean;
   onClick: () => void;
-}> = ({ index, total, selected, label, badge, icon, scrollable, onClick }) => {
+}> = ({ index, total, selected, label, badge, icon, scrollable, compact = false, onClick }) => {
   const { tokens } = useM3Theme();
   const [pressed, setPressed] = useState(false);
 
   const isFirst = index === 0;
   const isLast = index === total - 1;
 
+  const pillR = compact ? 18 : 22;
   const targetCorners = pressed
-    ? { topStart: 10, topEnd: 10, bottomEnd: 10, bottomStart: 10 }
+    ? { topStart: 8, topEnd: 8, bottomEnd: 8, bottomStart: 8 }
     : selected
-      ? { topStart: 22, topEnd: 22, bottomEnd: 22, bottomStart: 22 }
+      ? { topStart: pillR, topEnd: pillR, bottomEnd: pillR, bottomStart: pillR }
       : {
-          topStart: isFirst ? 22 : 6,
-          bottomStart: isFirst ? 22 : 6,
-          topEnd: isLast ? 22 : 6,
-          bottomEnd: isLast ? 22 : 6,
+          topStart: isFirst ? pillR : 6,
+          bottomStart: isFirst ? pillR : 6,
+          topEnd: isLast ? pillR : 6,
+          bottomEnd: isLast ? pillR : 6,
         };
 
   const borderRadius = useAnimatedCorners(targetCorners, M3_SPRINGS.lessSpringy);
@@ -740,9 +758,9 @@ const ConnectedSegmentButton: React.FC<{
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        gap: 6,
-        height: 40,
-        padding: '0 15px',
+        gap: compact ? 4 : 6,
+        height: compact ? 32 : 40,
+        padding: compact ? '0 11px' : '0 15px',
         borderRadius,
         backgroundColor: selected ? tokens.primary : tokens.surfaceContainerHigh,
         color: selected ? tokens.onPrimary : tokens.onSurfaceVariant,
@@ -750,7 +768,7 @@ const ConnectedSegmentButton: React.FC<{
         transform: `scaleX(${scaleX})`,
         fontFamily: 'Outfit, sans-serif',
         fontWeight: selected ? 700 : 500,
-        fontSize: '0.86rem',
+        fontSize: compact ? '0.76rem' : '0.86rem',
         whiteSpace: 'nowrap',
         cursor: 'pointer',
         zIndex: selected ? 2 : 1,
@@ -762,9 +780,9 @@ const ConnectedSegmentButton: React.FC<{
       {badge !== undefined && (
         <span
           style={{
-            padding: '1px 7px',
+            padding: compact ? '0 5px' : '1px 7px',
             borderRadius: 999,
-            fontSize: '0.74rem',
+            fontSize: compact ? '0.68rem' : '0.74rem',
             fontWeight: 700,
             backgroundColor: selected ? tokens.onPrimary : tokens.surfaceContainerHighest,
             color: selected ? tokens.primary : tokens.onSurface,
@@ -924,8 +942,18 @@ export const ApertureThemeSwatch: React.FC<{
   selected?: boolean;
   label: string;
   sublabel?: string;
+  fullWidth?: boolean;
   onClick: () => void;
-}> = ({ primary, secondary, tertiary, selected = false, label, sublabel, onClick }) => {
+}> = ({
+  primary,
+  secondary,
+  tertiary,
+  selected = false,
+  label,
+  sublabel,
+  fullWidth = false,
+  onClick,
+}) => {
   const { tokens } = useM3Theme();
   const [pressed, setPressed] = useState(false);
   const scale = useSpringValue(pressed ? 0.94 : 1, M3_SPRINGS.springy);
@@ -941,15 +969,18 @@ export const ApertureThemeSwatch: React.FC<{
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
+        justifyContent: 'flex-start',
         gap: 6,
-        padding: '10px 8px',
+        padding: fullWidth ? '10px 6px' : '10px 8px',
         borderRadius: 18,
         backgroundColor: selected ? tokens.secondaryContainer : 'transparent',
         color: selected ? tokens.onSecondaryContainer : tokens.onSurface,
         border: `1px solid ${selected ? tokens.primary : 'transparent'}`,
         transform: `scale(${scale})`,
         cursor: 'pointer',
-        width: 96,
+        width: fullWidth ? '100%' : 96,
+        height: fullWidth ? '100%' : undefined,
+        minWidth: 0,
         boxSizing: 'border-box',
       }}
     >
@@ -958,9 +989,15 @@ export const ApertureThemeSwatch: React.FC<{
           padding: 3,
           borderRadius: 999,
           border: selected ? `2px solid ${tokens.onSurface}` : '2px solid transparent',
+          flexShrink: 0,
         }}
       >
-        <svg width="52" height="52" viewBox="0 0 100 100" style={{ display: 'block', borderRadius: 999 }}>
+        <svg
+          width={fullWidth ? '46' : '52'}
+          height={fullWidth ? '46' : '52'}
+          viewBox="0 0 100 100"
+          style={{ display: 'block', borderRadius: 999 }}
+        >
           {/* Top 180deg arc: Primary */}
           <path d="M 0 50 A 50 50 0 0 1 100 50 L 50 50 Z" fill={primary} />
           {/* Bottom-left 90deg arc: Secondary */}
@@ -980,10 +1017,17 @@ export const ApertureThemeSwatch: React.FC<{
       </div>
       <div
         style={{
-          fontSize: '0.76rem',
+          fontSize: fullWidth ? '0.74rem' : '0.76rem',
           fontWeight: selected ? 700 : 500,
           textAlign: 'center',
           lineHeight: 1.2,
+          maxWidth: '100%',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          display: '-webkit-box',
+          WebkitLineClamp: 2,
+          WebkitBoxOrient: 'vertical',
+          wordBreak: 'break-word',
         }}
       >
         {label}
@@ -991,9 +1035,13 @@ export const ApertureThemeSwatch: React.FC<{
       {sublabel && (
         <div
           style={{
-            fontSize: '0.66rem',
+            fontSize: '0.64rem',
             opacity: 0.72,
             fontWeight: 600,
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
           }}
         >
           {sublabel}

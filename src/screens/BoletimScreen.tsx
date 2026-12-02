@@ -24,12 +24,19 @@ import {
   ArrowUpDown,
   Share2,
   Loader2,
+  Sparkles,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
+import {
+  BoletimTransparencyModal,
+  TransparencyTriggerButton,
+} from '../components/TransparencyModal';
 import { Capacitor } from '@capacitor/core';
-import { createBoletimPdfLink, fetchBoletimPdf } from '../api/nsacClient';
+import { createBoletimPdfLink, fetchBoletimPdf, fetchCustomSliceAnalytics } from '../api/nsacClient';
 import { openExternalUrl } from '../platform/openExternal';
 import { renderSubjectIcon, stripAccents } from '../utils/subjectIcons';
-import type { AllYearsResponse, FullGrades, UnifiedBimesterData, YearInfo } from '../api/types';
+import type { AllYearsResponse, CustomSliceAnalyticsResponse, FullGrades, UnifiedBimesterData, YearInfo } from '../api/types';
 import { useM3Theme } from '../theme/ThemeContext';
 import {
   AnimatedNumber,
@@ -114,6 +121,19 @@ function levenshteinDistance(a: string, b: string): number {
  * Matches substring directly, abbreviation, or Levenshtein edit distance against words.
  */
 function fuzzyMatchSubject(subjectName: string, normQuery: string): boolean {
+  if (!normQuery) return true;
+  const tokens = normQuery
+    .split(/[,;\n]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  if (tokens.length > 1) {
+    return tokens.some((tok) => fuzzyMatchSubjectSingle(subjectName, tok));
+  }
+  return fuzzyMatchSubjectSingle(subjectName, tokens[0]!);
+}
+
+function fuzzyMatchSubjectSingle(subjectName: string, normQuery: string): boolean {
   if (!normQuery) return true;
   const normName = stripAccents(subjectName);
   if (normName.includes(normQuery)) return true;
@@ -445,7 +465,14 @@ export const BoletimScreen: React.FC<{
   const [searchQuery, setSearchQuery] = useState('');
   const [minGradeFilter, setMinGradeFilter] = useState<number>(0);
   const [onlyBelowClassAvg, setOnlyBelowClassAvg] = useState(false);
+  const [showHeroDashboard, setShowHeroDashboard] = useState(true);
+  const [showCustomAnalytics, setShowCustomAnalytics] = useState(false);
+  const [customSubjects, setCustomSubjects] = useState<string[]>([]);
+  const [customBimesters, setCustomBimesters] = useState<number[]>([1, 2, 3, 4]);
+  const [customAnalytics, setCustomAnalytics] = useState<CustomSliceAnalyticsResponse | null>(null);
+  const [customAnalyticsLoading, setCustomAnalyticsLoading] = useState(false);
   const [showAdvancedFilterMenu, setShowAdvancedFilterMenu] = useState(false);
+  const [showTransparency, setShowTransparency] = useState(false);
   useBackLayer(showAdvancedFilterMenu, () => setShowAdvancedFilterMenu(false));
   const [collapsedFilterGroups, setCollapsedFilterGroups] = useState<Record<string, boolean>>({});
   const [advFilters, setAdvFilters] = useState<AdvancedBoletimFilters>(DEFAULT_ADVANCED_FILTERS);
@@ -514,6 +541,45 @@ export const BoletimScreen: React.FC<{
     return years[0] ?? null;
   }, [years, selectedYearNum]);
 
+  // Default customSubjects to ALL subjects of the active year
+  useEffect(() => {
+    if (!activeYear) return;
+    setCustomSubjects(activeYear.grades.map((g) => g.subjectName));
+  }, [activeYear?.year]);
+
+  // Fetch fast cache-backed custom slice analytics when opened or selection changes
+  useEffect(() => {
+    if (!token || !activeYear || !showCustomAnalytics) return;
+    let cancelled = false;
+    setCustomAnalyticsLoading(true);
+    const timer = window.setTimeout(() => {
+      void fetchCustomSliceAnalytics(token, {
+        school_year: activeYear.year,
+        subjects:
+          customSubjects.length > 0 && customSubjects.length < activeYear.grades.length
+            ? customSubjects
+            : undefined,
+        bimesters:
+          customBimesters.length > 0 && customBimesters.length < 4
+            ? customBimesters
+            : undefined,
+      })
+        .then((res) => {
+          if (!cancelled) setCustomAnalytics(res);
+        })
+        .catch(() => {
+          // ignore silently
+        })
+        .finally(() => {
+          if (!cancelled) setCustomAnalyticsLoading(false);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [token, activeYear?.year, showCustomAnalytics, customSubjects, customBimesters]);
+
   // Compute global statistics & deep academic insights for the active school year
   const yearAnalytics = useMemo(() => {
     if (!activeYear) {
@@ -523,6 +589,12 @@ export const BoletimScreen: React.FC<{
         delta: 0,
         totalAbsences: 0,
         bimesterAbsences: [0, 0, 0, 0] as [number, number, number, number],
+        bimesterTopAbsenceSubject: [null, null, null, null] as [
+          SubjectAcademicAnalysis | null,
+          SubjectAcademicAnalysis | null,
+          SubjectAcademicAnalysis | null,
+          SubjectAcademicAnalysis | null,
+        ],
         recoveryCount: 0,
         recoveryOrBelowSixCount: 0,
         belowSixCount: 0,
@@ -629,6 +701,25 @@ export const BoletimScreen: React.FC<{
       .sort((a, b) => b.totalAbsences - a.totalAbsences);
     const topAbsenceSubject = sortedByAbsences[0] ?? null;
 
+    const bimesterTopAbsenceSubject = [1, 2, 3, 4].map((bNum) => {
+      let best: SubjectAcademicAnalysis | null = null;
+      let bestF = 0;
+      for (const a of analyses) {
+        const bi = a.subject.bimesters.find((x) => x.bimester === bNum);
+        const f = bi?.personal.absences ?? 0;
+        if (f > bestF) {
+          bestF = f;
+          best = a;
+        }
+      }
+      return best;
+    }) as [
+      SubjectAcademicAnalysis | null,
+      SubjectAcademicAnalysis | null,
+      SubjectAcademicAnalysis | null,
+      SubjectAcademicAnalysis | null,
+    ];
+
     const personalAvg = personalCount > 0 ? personalSum / personalCount : 0;
     const classAvg = classCount > 0 ? classSum / classCount : 0;
 
@@ -638,6 +729,7 @@ export const BoletimScreen: React.FC<{
       delta: personalAvg - classAvg,
       totalAbsences,
       bimesterAbsences,
+      bimesterTopAbsenceSubject,
       recoveryCount,
       recoveryOrBelowSixCount,
       belowSixCount,
@@ -890,40 +982,50 @@ export const BoletimScreen: React.FC<{
   }
 
   const deltaPositive = yearAnalytics.delta >= 0;
+  const allSubjectsPassed =
+    yearAnalytics.subjectCount > 0 && yearAnalytics.mathPassedCount === yearAnalytics.subjectCount;
+  const passRatioPct =
+    yearAnalytics.subjectCount > 0
+      ? Math.round((yearAnalytics.mathPassedCount / yearAnalytics.subjectCount) * 100)
+      : 0;
 
   return (
     <div
       onClickCapture={captureSubjectOrigin}
-      style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 18 : 14 }}
+      style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 14 : 12 }}
     >
-      {/* 1. HERO CARD */}
+      {/* 1. COMPACT HERO HEADER + VISUAL DOPAMINE DASHBOARD */}
       <section
+        data-no-size-morph
         style={{
-          borderRadius: isMaterialYou ? 32 : 12,
-          padding: isMaterialYou ? '24px 22px' : '20px 20px',
+          borderRadius: isMaterialYou ? 30 : 14,
+          padding: isMaterialYou ? '18px 20px' : '16px 18px',
           backgroundColor: tokens.surfaceContainerLow,
           border: `1px solid ${tokens.outlineVariant}`,
           position: 'relative',
           overflow: 'hidden',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 14,
         }}
       >
         {isMaterialYou && (
           <div
             style={{
               position: 'absolute',
-              top: -60,
+              top: -80,
               right: -30,
-              width: 240,
-              height: 240,
+              width: 260,
+              height: 260,
               borderRadius: 999,
-              background: `radial-gradient(circle, ${tokens.primaryContainer} 0%, transparent 70%)`,
-              opacity: 0.55,
+              background: `radial-gradient(circle, ${allSubjectsPassed ? tokens.gradeSuccessContainer : tokens.primaryContainer} 0%, transparent 72%)`,
+              opacity: 0.65,
               pointerEvents: 'none',
             }}
           />
         )}
 
-        {/* Top row: Detected Class Code + Year Selector Pills */}
+        {/* Top Bar: Class Identity + Year Pills + PDF + How it works */}
         <div
           style={{
             display: 'flex',
@@ -931,32 +1033,32 @@ export const BoletimScreen: React.FC<{
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 12,
-            marginBottom: 18,
             position: 'relative',
             zIndex: 1,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <IconShapeContainer size={isMaterialYou ? 54 : 42} active>
-              <Award size={isMaterialYou ? 26 : 20} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            <IconShapeContainer size={isMaterialYou ? 46 : 38} active>
+              <Award size={isMaterialYou ? 22 : 18} />
             </IconShapeContainer>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span
                   className={!isMaterialYou ? 'openai-serif-display' : undefined}
                   style={{
-                    fontSize: isMaterialYou ? '1.65rem' : '2.1rem',
+                    fontSize: isMaterialYou ? '1.5rem' : '1.8rem',
                     fontWeight: isMaterialYou ? 800 : 400,
                     letterSpacing: '-0.02em',
+                    lineHeight: 1.1,
                   }}
                 >
                   {activeYear.title}
                 </span>
                 <span
                   style={{
-                    padding: isMaterialYou ? '4px 12px' : '2px 8px',
+                    padding: isMaterialYou ? '3px 10px' : '2px 7px',
                     borderRadius: isMaterialYou ? 999 : 6,
-                    fontSize: '0.74rem',
+                    fontSize: '0.72rem',
                     fontWeight: 700,
                     backgroundColor: tokens.primaryContainer,
                     color: tokens.onPrimaryContainer,
@@ -965,14 +1067,12 @@ export const BoletimScreen: React.FC<{
                   {activeYear.year} • {activeYear.status}
                 </span>
               </div>
-              <div style={{ fontSize: '0.8rem', color: tokens.onSurfaceVariant, marginTop: 2 }}>
-                {yearAnalytics.subjectCount} disciplinas • Meta de aprovação direta CTI: 24,0 pts
-                (média 6,0)
+              <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant, marginTop: 2 }}>
+                {yearAnalytics.subjectCount} disciplinas • Meta direta CTI: 24,0 pts (média 6,0)
               </div>
             </div>
           </div>
 
-          {/* School Year Connected Pill Selector + Share Boletim PDF button */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', maxWidth: '100%', minWidth: 0 }}>
             {years.length > 1 && (
               <div style={{ maxWidth: '100%', minWidth: 0 }}>
@@ -1076,190 +1176,372 @@ export const BoletimScreen: React.FC<{
                   }
                 }}
               >
-                {sharingPdf ? 'Gerando PDF...' : 'Compartilhar PDF'}
+                {sharingPdf ? 'Gerando...' : 'PDF'}
               </EnhancedMorphButton>
             )}
+            <TransparencyTriggerButton label="Como funciona?" onClick={() => setShowTransparency(true)} />
+            <button
+              type="button"
+              onClick={() => setShowHeroDashboard((v) => !v)}
+              title={showHeroDashboard ? 'Recolher painel visual' : 'Expandir painel visual'}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '6px 10px',
+                borderRadius: isMaterialYou ? 999 : 8,
+                border: `1px solid ${tokens.outlineVariant}`,
+                backgroundColor: tokens.surfaceContainer,
+                color: tokens.onSurfaceVariant,
+                fontSize: '0.73rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              <span>{showHeroDashboard ? 'Recolher' : 'Painel'}</span>
+              {showHeroDashboard ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
             {sharePdfError && (
               <span style={{ fontSize: '0.74rem', color: tokens.error }}>{sharePdfError}</span>
             )}
           </div>
         </div>
 
-        {/* Hero Metrics Grid */}
+        <Expandable open={showHeroDashboard}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {/* Visual Dashboard Row 1: Glowing Approval Ring + 0–10 Spectrum Ruler (Você vs. Turma) */}
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))',
-            gap: 10,
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 275px), 1fr))',
+            gap: 12,
             position: 'relative',
             zIndex: 1,
           }}
         >
-          {/* Your General Average (M.B.) */}
+          {/* Card A: Dopamine Approval Ring + General Average */}
           <div
             style={{
-              padding: '15px 16px',
-              borderRadius: isMaterialYou ? 24 : 10,
-              backgroundColor: isMaterialYou ? tokens.primaryContainer : tokens.surfaceContainer,
-              color: isMaterialYou ? tokens.onPrimaryContainer : tokens.onSurface,
-              border: isMaterialYou ? 'none' : `1px solid ${tokens.outlineVariant}`,
+              padding: '16px 18px',
+              borderRadius: isMaterialYou ? 24 : 12,
+              background: isMaterialYou
+                ? `linear-gradient(135deg, ${allSubjectsPassed ? tokens.gradeSuccessContainer : tokens.primaryContainer}55 0%, ${tokens.surfaceContainer} 68%)`
+                : tokens.surfaceContainer,
+              border: `1px solid ${allSubjectsPassed ? `${tokens.gradeSuccess}44` : tokens.outlineVariant}`,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 16,
             }}
           >
-            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: isMaterialYou ? undefined : tokens.onSurfaceVariant, opacity: 0.85, textTransform: 'uppercase' }}>
-              Sua Média Geral (M.B.)
+            <div style={{ position: 'relative', width: 78, height: 78, flexShrink: 0 }}>
+              <svg viewBox="0 0 80 80" style={{ width: 78, height: 78, transform: 'rotate(-90deg)', overflow: 'visible' }}>
+                <circle
+                  cx="40"
+                  cy="40"
+                  r="33"
+                  fill="none"
+                  stroke={tokens.surfaceContainerHighest}
+                  strokeWidth="8"
+                />
+                <circle
+                  cx="40"
+                  cy="40"
+                  r="33"
+                  fill="none"
+                  stroke={allSubjectsPassed ? tokens.gradeSuccess : tokens.primary}
+                  strokeWidth="8"
+                  strokeLinecap="round"
+                  strokeDasharray={`${(2 * Math.PI * 33).toFixed(1)}`}
+                  strokeDashoffset={`${(2 * Math.PI * 33 * (1 - passRatioPct / 100)).toFixed(1)}`}
+                  style={{
+                    transition: 'stroke-dashoffset 600ms cubic-bezier(0.22, 1, 0.36, 1)',
+                    filter: `drop-shadow(0 0 6px ${allSubjectsPassed ? tokens.gradeSuccess : tokens.primary}55)`,
+                  }}
+                />
+              </svg>
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  lineHeight: 1.05,
+                }}
+              >
+                <span
+                  style={{
+                    fontWeight: 900,
+                    fontSize: '1.02rem',
+                    color: allSubjectsPassed ? tokens.gradeSuccess : tokens.primary,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {passRatioPct}%
+                </span>
+                <span style={{ fontSize: '0.58rem', fontWeight: 700, color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                  meta 24
+                </span>
+              </div>
             </div>
-            <div
-              style={{
-                fontSize: isMaterialYou ? '2.1rem' : '1.85rem',
-                fontWeight: 800,
-                lineHeight: 1.15,
-                marginTop: 4,
-              }}
-            >
-              <AnimatedNumber value={yearAnalytics.personalAvg} decimals={2} />
-            </div>
-            <div style={{ fontSize: '0.75rem', marginTop: 4, opacity: 0.9 }}>
-              {yearAnalytics.mathPassedCount} de {yearAnalytics.subjectCount} já aprovadas
+
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: tokens.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Sua Média Geral
+                </span>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '2px 9px',
+                    borderRadius: 999,
+                    fontSize: '0.7rem',
+                    fontWeight: 800,
+                    backgroundColor: allSubjectsPassed
+                      ? tokens.gradeSuccessContainer
+                      : tokens.secondaryContainer,
+                    color: allSubjectsPassed
+                      ? tokens.onGradeSuccessContainer
+                      : tokens.onSecondaryContainer,
+                  }}
+                >
+                  {allSubjectsPassed && <CheckCircle2 size={11} />}
+                  {yearAnalytics.mathPassedCount}/{yearAnalytics.subjectCount} aprovadas
+                </span>
+              </div>
+
+              <div
+                style={{
+                  fontSize: '2rem',
+                  fontWeight: 900,
+                  lineHeight: 1.08,
+                  marginTop: 4,
+                  color: tokens.onSurface,
+                  letterSpacing: '-0.03em',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                <AnimatedNumber value={yearAnalytics.personalAvg} decimals={2} />
+              </div>
+
+              <div style={{ fontSize: '0.75rem', color: tokens.onSurfaceVariant, marginTop: 4 }}>
+                {allSubjectsPassed
+                  ? yearAnalytics.recoveryCount > 0
+                    ? `Todas garantidas • ${yearAnalytics.recoveryCount} matéria(s) c/ rec.`
+                    : 'Todas as matérias garantidas • ano limpo!'
+                  : yearAnalytics.needsAttentionCount > 0
+                    ? `${yearAnalytics.needsAttentionCount} matéria(s) pedindo atenção`
+                    : `${yearAnalytics.subjectCount - yearAnalytics.mathPassedCount} matéria(s) em andamento`}
+              </div>
             </div>
           </div>
 
-          {/* Class General Average (M.T.) */}
+          {/* Card B: Visual 0–10 Spectrum Ruler (Você vs. Turma) */}
           <div
             style={{
-              padding: '15px 16px',
-              borderRadius: isMaterialYou ? 24 : 10,
-              backgroundColor: isMaterialYou ? tokens.secondaryContainer : tokens.surfaceContainer,
-              color: isMaterialYou ? tokens.onSecondaryContainer : tokens.onSurface,
-              border: isMaterialYou ? 'none' : `1px solid ${tokens.outlineVariant}`,
-            }}
-          >
-            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: isMaterialYou ? undefined : tokens.onSurfaceVariant, opacity: 0.85, textTransform: 'uppercase' }}>
-              Média da Sala (M.T.)
-            </div>
-            <div
-              style={{
-                fontSize: isMaterialYou ? '2.1rem' : '1.85rem',
-                fontWeight: 800,
-                lineHeight: 1.15,
-                marginTop: 4,
-              }}
-            >
-              <AnimatedNumber value={yearAnalytics.classAvg} decimals={2} />
-            </div>
-            <div style={{ fontSize: '0.75rem', marginTop: 4, opacity: 0.9 }}>
-              Acima da sala em {yearAnalytics.aboveClassCount} de{' '}
-              {yearAnalytics.comparedWithClassCount || yearAnalytics.subjectCount} matérias
-            </div>
-          </div>
-
-          {/* Comparative Delta vs Class */}
-          <div
-            style={{
-              padding: '15px 16px',
-              borderRadius: isMaterialYou ? 24 : 10,
-              backgroundColor: deltaPositive
-                ? tokens.gradeSuccessContainer
-                : tokens.gradeWarningContainer,
-              color: deltaPositive
-                ? tokens.onGradeSuccessContainer
-                : tokens.onGradeWarningContainer,
-              border: isMaterialYou ? 'none' : `1px solid ${tokens.outlineVariant}`,
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                fontSize: '0.72rem',
-                fontWeight: 700,
-                textTransform: 'uppercase',
-              }}
-            >
-              <span>Diferença vs Sala</span>
-              {deltaPositive ? <TrendingUp size={15} /> : <TrendingDown size={15} />}
-            </div>
-            <div
-              style={{
-                fontSize: isMaterialYou ? '2.1rem' : '1.85rem',
-                fontWeight: 800,
-                lineHeight: 1.15,
-                marginTop: 4,
-              }}
-            >
-              <AnimatedNumber value={yearAnalytics.delta} decimals={2} showPlusSign />
-            </div>
-            <div style={{ fontSize: '0.75rem', marginTop: 4 }}>
-              {deltaPositive ? 'Acima da média da turma' : 'Abaixo da média da turma'}
-            </div>
-          </div>
-
-          {/* Total Absences & Recovery Status */}
-          <div
-            style={{
-              padding: '15px 16px',
-              borderRadius: isMaterialYou ? 24 : 10,
-              backgroundColor: isMaterialYou ? tokens.surfaceContainerHigh : tokens.surfaceContainer,
-              color: tokens.onSurface,
+              padding: '16px 18px',
+              borderRadius: isMaterialYou ? 24 : 12,
+              backgroundColor: tokens.surfaceContainer,
               border: `1px solid ${tokens.outlineVariant}`,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: 10,
             }}
           >
-            <div style={{ fontSize: '0.72rem', fontWeight: 700, color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Faltas & Recuperações
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: '0.68rem', fontWeight: 800, color: tokens.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Você vs. Média da Turma
+                </div>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 3 }}>
+                  <span style={{ fontSize: '1.5rem', fontWeight: 900, color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                    <AnimatedNumber value={yearAnalytics.personalAvg} decimals={2} />
+                  </span>
+                  <span style={{ fontSize: '0.8rem', fontWeight: 700, color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                    vs. M.T. {yearAnalytics.classAvg.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  fontSize: '0.76rem',
+                  fontWeight: 800,
+                  backgroundColor: deltaPositive
+                    ? tokens.gradeSuccessContainer
+                    : tokens.surfaceContainerHighest,
+                  color: deltaPositive
+                    ? tokens.onGradeSuccessContainer
+                    : tokens.onSurfaceVariant,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {deltaPositive ? <TrendingUp size={13} /> : <TrendingDown size={13} />}
+                <AnimatedNumber value={yearAnalytics.delta} decimals={2} showPlusSign />
+              </span>
             </div>
-            <div
-              style={{
-                fontSize: isMaterialYou ? '2.1rem' : '1.85rem',
-                fontWeight: 800,
-                lineHeight: 1.15,
-                marginTop: 4,
-              }}
-            >
-              <AnimatedNumber value={yearAnalytics.totalAbsences} decimals={0} suffix=" F." />
-            </div>
-            <div style={{ fontSize: '0.75rem', marginTop: 4, color: tokens.onSurfaceVariant }}>
-              {yearAnalytics.recoveryCount > 0
-                ? `${yearAnalytics.recoveryCount} matéria(s) c/ rec.`
-                : 'Nenhuma recuperação registrada'}
+
+            {/* Visual 0–10 Spectrum with 6.0 Passing Marker */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7, position: 'relative' }}>
+              <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {/* Vertical 6.0 cut-off reference line */}
+                <div
+                  title="Média mínima CTI: 6,0"
+                  style={{
+                    position: 'absolute',
+                    left: 'calc(44px + (100% - 44px) * 0.6)',
+                    top: -2,
+                    bottom: -2,
+                    width: 1.5,
+                    borderLeft: `1.5px dashed ${tokens.outline}`,
+                    opacity: 0.55,
+                    pointerEvents: 'none',
+                    zIndex: 2,
+                  }}
+                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ width: 36, fontSize: '0.69rem', fontWeight: 800, color: tokens.primary }}>Você</span>
+                  <div
+                    style={{
+                      flex: 1,
+                      height: 10,
+                      borderRadius: 999,
+                      backgroundColor: tokens.surfaceContainerHighest,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(2, yearAnalytics.personalAvg * 10))}%`,
+                        height: '100%',
+                        borderRadius: 999,
+                        background: `linear-gradient(90deg, ${tokens.primary}BB, ${tokens.primary})`,
+                        transition: 'width 500ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ width: 36, fontSize: '0.69rem', fontWeight: 700, color: tokens.onSurfaceVariant }}>Sala</span>
+                  <div
+                    style={{
+                      flex: 1,
+                      height: 8,
+                      borderRadius: 999,
+                      backgroundColor: tokens.surfaceContainerHighest,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(2, yearAnalytics.classAvg * 10))}%`,
+                        height: '100%',
+                        borderRadius: 999,
+                        backgroundColor: tokens.outline,
+                        opacity: 0.78,
+                        transition: 'width 500ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  fontSize: '0.72rem',
+                  color: tokens.onSurfaceVariant,
+                }}
+              >
+                <span>
+                  Acima da sala em <strong style={{ color: tokens.onSurface }}>{yearAnalytics.aboveClassCount}</strong> de{' '}
+                  <strong style={{ color: tokens.onSurface }}>{yearAnalytics.comparedWithClassCount || yearAnalytics.subjectCount}</strong> matérias
+                </span>
+                <span style={{ fontSize: '0.66rem', opacity: 0.8 }}>corte: 6,0</span>
+              </div>
             </div>
           </div>
         </div>
 
-        {/* High-Value Inferred Academic Metadata Strip (Best vs Class, Study Priority, Absence Concentration) */}
+        {/* Visual Dashboard Row 2: 3 Rich Visual Mini-Cards (Destaque, Meta 24 pts, Faltas) */}
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
             gap: 10,
-            marginTop: 10,
             position: 'relative',
             zIndex: 1,
           }}
         >
           {yearAnalytics.bestVsClass && (
-            <div
+            <button
+              type="button"
               onClick={() => setSelectedSubjectName(yearAnalytics.bestVsClass!.subject.subjectName)}
               style={{
-                padding: '11px 14px',
-                borderRadius: isMaterialYou ? 20 : 8,
+                textAlign: 'left',
+                padding: '13px 15px',
+                borderRadius: isMaterialYou ? 20 : 10,
                 backgroundColor: tokens.surfaceContainer,
                 border: `1px solid ${tokens.outlineVariant}`,
                 cursor: 'pointer',
                 display: 'flex',
-                alignItems: 'center',
+                flexDirection: 'column',
                 justifyContent: 'space-between',
-                gap: 10,
+                gap: 8,
+                color: tokens.onSurface,
+                font: 'inherit',
+                minWidth: 0,
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.gradeSuccess, textTransform: 'uppercase' }}>
-                  Maior Destaque vs Sala
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.68rem', fontWeight: 800, color: tokens.gradeSuccess, textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                  <Sparkles size={12} /> Onde você brilha
+                </span>
+                <span
+                  style={{
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    backgroundColor: tokens.gradeSuccessContainer,
+                    color: tokens.onGradeSuccessContainer,
+                    flexShrink: 0,
+                  }}
+                >
+                  <AnimatedNumber value={yearAnalytics.bestVsClass.deltaVsClass ?? 0} decimals={1} showPlusSign />
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 9,
+                    backgroundColor: tokens.gradeSuccessContainer,
+                    color: tokens.onGradeSuccessContainer,
+                    display: 'grid',
+                    placeItems: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  {renderSubjectIcon(yearAnalytics.bestVsClass.subject.subjectName, 15)}
                 </div>
                 <div
                   style={{
-                    fontWeight: 700,
+                    fontWeight: 800,
                     fontSize: '0.88rem',
-                    marginTop: 2,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
@@ -1267,55 +1549,105 @@ export const BoletimScreen: React.FC<{
                 >
                   {yearAnalytics.bestVsClass.subject.subjectName}
                 </div>
-                <div style={{ fontSize: '0.73rem', color: tokens.onSurfaceVariant }}>
-                  Sua média: {(yearAnalytics.bestVsClass.personalAvg ?? 0).toFixed(1)} vs Sala:{' '}
-                  {(yearAnalytics.bestVsClass.classAvg ?? 0).toFixed(1)}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ height: 5, borderRadius: 999, backgroundColor: tokens.surfaceContainerHighest, overflow: 'hidden', position: 'relative' }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, (yearAnalytics.bestVsClass.personalAvg ?? 0) * 10)}%`,
+                      height: '100%',
+                      borderRadius: 999,
+                      backgroundColor: tokens.gradeSuccess,
+                    }}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.71rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  <span>Você: <strong style={{ color: tokens.onSurface }}>{(yearAnalytics.bestVsClass.personalAvg ?? 0).toFixed(1)}</strong></span>
+                  <span>Sala: {(yearAnalytics.bestVsClass.classAvg ?? 0).toFixed(1)}</span>
                 </div>
               </div>
-              <span
-                style={{
-                  padding: '3px 9px',
-                  borderRadius: isMaterialYou ? 999 : 6,
-                  fontSize: '0.75rem',
-                  fontWeight: 800,
-                  backgroundColor: tokens.gradeSuccessContainer,
-                  color: tokens.onGradeSuccessContainer,
-                  flexShrink: 0,
-                }}
-              >
-                <AnimatedNumber
-                  value={yearAnalytics.bestVsClass.deltaVsClass ?? 0}
-                  decimals={1}
-                  showPlusSign
-                />
-              </span>
-            </div>
+            </button>
           )}
 
           {yearAnalytics.priorityStudy && (
-            <div
+            <button
+              type="button"
               onClick={() => setSelectedSubjectName(yearAnalytics.priorityStudy!.subject.subjectName)}
               style={{
-                padding: '11px 14px',
-                borderRadius: isMaterialYou ? 20 : 8,
+                textAlign: 'left',
+                padding: '13px 15px',
+                borderRadius: isMaterialYou ? 20 : 10,
                 backgroundColor: tokens.surfaceContainer,
                 border: `1px solid ${tokens.outlineVariant}`,
                 cursor: 'pointer',
                 display: 'flex',
-                alignItems: 'center',
+                flexDirection: 'column',
                 justifyContent: 'space-between',
-                gap: 10,
+                gap: 8,
+                color: tokens.onSurface,
+                font: 'inherit',
+                minWidth: 0,
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.gradeWarning, textTransform: 'uppercase' }}>
-                  Prioridade de Estudo (Meta 24 pts)
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    fontSize: '0.68rem',
+                    fontWeight: 800,
+                    color: allSubjectsPassed ? tokens.primary : tokens.gradeWarning,
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.03em',
+                  }}
+                >
+                  <Target size={12} /> {allSubjectsPassed ? 'Menor margem' : 'Foco de estudo'}
+                </span>
+                <span
+                  style={{
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    backgroundColor: allSubjectsPassed
+                      ? tokens.secondaryContainer
+                      : yearAnalytics.priorityStudy.goalStatus === 'needs_recovery'
+                        ? tokens.errorContainer
+                        : tokens.gradeWarningContainer,
+                    color: allSubjectsPassed
+                      ? tokens.onSecondaryContainer
+                      : yearAnalytics.priorityStudy.goalStatus === 'needs_recovery'
+                        ? tokens.onErrorContainer
+                        : tokens.onGradeWarningContainer,
+                    fontVariantNumeric: 'tabular-nums',
+                    flexShrink: 0,
+                  }}
+                >
+                  {yearAnalytics.priorityStudy.accumulatedPoints.toFixed(1)}/24
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 9,
+                    backgroundColor: allSubjectsPassed ? tokens.secondaryContainer : tokens.gradeWarningContainer,
+                    color: allSubjectsPassed ? tokens.onSecondaryContainer : tokens.onGradeWarningContainer,
+                    display: 'grid',
+                    placeItems: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  {renderSubjectIcon(yearAnalytics.priorityStudy.subject.subjectName, 15)}
                 </div>
                 <div
                   style={{
-                    fontWeight: 700,
+                    fontWeight: 800,
                     fontSize: '0.88rem',
-                    marginTop: 2,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
@@ -1323,295 +1655,309 @@ export const BoletimScreen: React.FC<{
                 >
                   {yearAnalytics.priorityStudy.subject.subjectName}
                 </div>
-                <div style={{ fontSize: '0.73rem', color: tokens.onSurfaceVariant }}>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ height: 5, borderRadius: 999, backgroundColor: tokens.surfaceContainerHighest, overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, (yearAnalytics.priorityStudy.accumulatedPoints / CTI_PASSING_POINTS_TOTAL) * 100)}%`,
+                      height: '100%',
+                      borderRadius: 999,
+                      backgroundColor: allSubjectsPassed ? tokens.gradeSuccess : tokens.gradeWarning,
+                    }}
+                  />
+                </div>
+                <div
+                  style={{
+                    fontSize: '0.71rem',
+                    color: tokens.onSurfaceVariant,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
                   {yearAnalytics.priorityStudy.goalBadgeText}
                 </div>
               </div>
-              <span
-                style={{
-                  padding: '3px 9px',
-                  borderRadius: isMaterialYou ? 999 : 6,
-                  fontSize: '0.73rem',
-                  fontWeight: 800,
-                  backgroundColor:
-                    yearAnalytics.priorityStudy.goalStatus === 'needs_recovery'
-                      ? tokens.errorContainer
-                      : tokens.gradeWarningContainer,
-                  color:
-                    yearAnalytics.priorityStudy.goalStatus === 'needs_recovery'
-                      ? tokens.onErrorContainer
-                      : tokens.onGradeWarningContainer,
-                  flexShrink: 0,
-                }}
-              >
-                {yearAnalytics.priorityStudy.accumulatedPoints.toFixed(1)}/24
-              </span>
-            </div>
+            </button>
           )}
 
+          {/* Card 3: Visual Vertical Column Chart for Absences */}
           <div
             onClick={() =>
               yearAnalytics.topAbsenceSubject &&
               setSelectedSubjectName(yearAnalytics.topAbsenceSubject.subject.subjectName)
             }
+            title={
+              yearAnalytics.topAbsenceSubject
+                ? `Abrir ${yearAnalytics.topAbsenceSubject.subject.subjectName} (maior foco de faltas no ano)`
+                : undefined
+            }
             style={{
-              padding: '11px 14px',
-              borderRadius: isMaterialYou ? 20 : 8,
+              padding: '13px 15px',
+              borderRadius: isMaterialYou ? 20 : 10,
               backgroundColor: tokens.surfaceContainer,
               border: `1px solid ${tokens.outlineVariant}`,
               cursor: yearAnalytics.topAbsenceSubject ? 'pointer' : 'default',
               display: 'flex',
-              alignItems: 'center',
+              flexDirection: 'column',
               justifyContent: 'space-between',
-              gap: 10,
+              gap: 8,
+              minWidth: 0,
             }}
           >
-            <div style={{ width: '100%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.primary, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Distribuição de Faltas
-                </span>
-                <span
-                  style={{
-                    fontSize: '0.72rem',
-                    fontWeight: 700,
-                    padding: '2px 8px',
-                    borderRadius: 999,
-                    backgroundColor: tokens.surfaceContainerHighest,
-                    color: tokens.onSurface,
-                  }}
-                >
-                  {yearAnalytics.bimesterAbsences.reduce((acc, v) => acc + v, 0)}F no ano
-                </span>
-              </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ fontSize: '0.68rem', fontWeight: 800, color: tokens.primary, textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                Faltas por bimestre
+              </span>
+              <span
+                style={{
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  fontSize: '0.72rem',
+                  fontWeight: 800,
+                  backgroundColor: tokens.surfaceContainerHighest,
+                  color: tokens.onSurface,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {yearAnalytics.totalAbsences}F no ano
+              </span>
+            </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 }}>
-                {(() => {
-                  const maxBimF = Math.max(1, ...yearAnalytics.bimesterAbsences);
-                  return yearAnalytics.bimesterAbsences.map((f, i) => {
-                    const pct = Math.round((f / maxBimF) * 100);
-                    return (
-                      <div
-                        key={i}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, alignItems: 'end', height: 50 }}>
+              {(() => {
+                const maxBimF = Math.max(1, ...yearAnalytics.bimesterAbsences);
+                return yearAnalytics.bimesterAbsences.map((f, i) => {
+                  const barH = f === 0 ? 4 : Math.max(9, Math.round((f / maxBimF) * 28));
+                  const isPeak = f > 0 && f === maxBimF;
+                  const bimTopSubj = yearAnalytics.bimesterTopAbsenceSubject[i] ?? null;
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      disabled={!bimTopSubj}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (bimTopSubj) {
+                          setSelectedSubjectName(bimTopSubj.subject.subjectName);
+                        }
+                      }}
+                      title={
+                        bimTopSubj
+                          ? `${i + 1}ºB: mais faltas em ${bimTopSubj.subject.subjectName}`
+                          : `${i + 1}ºB: 0 faltas`
+                      }
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'flex-end',
+                        gap: 3,
+                        height: '100%',
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 0,
+                        cursor: bimTopSubj ? 'pointer' : 'default',
+                        font: 'inherit',
+                      }}
+                    >
+                      <span
                         style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 4,
-                          padding: '6px 8px',
-                          borderRadius: isMaterialYou ? 12 : 6,
-                          backgroundColor: tokens.surfaceContainerHigh,
-                          border: `1px solid ${tokens.outlineVariant}`,
+                          fontSize: '0.68rem',
+                          fontWeight: 800,
+                          color: isPeak ? tokens.primary : f > 0 ? tokens.onSurface : tokens.onSurfaceVariant,
+                          fontVariantNumeric: 'tabular-nums',
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '0.72rem' }}>
-                          <span style={{ color: tokens.onSurfaceVariant, fontWeight: 600 }}>{i + 1}ºB</span>
-                          <span style={{ fontWeight: 800, color: f > 0 ? tokens.onSurface : tokens.onSurfaceVariant }}>
-                            {f}F
-                          </span>
-                        </div>
-                        <div
-                          style={{
-                            height: 5,
-                            borderRadius: 999,
-                            backgroundColor: tokens.surfaceContainerHighest,
-                            overflow: 'hidden',
-                          }}
-                        >
-                          <div
-                            style={{
-                              width: `${f === 0 ? 0 : Math.max(14, pct)}%`,
-                              height: '100%',
-                              borderRadius: 999,
-                              backgroundColor: f === 0 ? 'transparent' : tokens.primary,
-                              transition: 'width 300ms ease',
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  });
-                })()}
-              </div>
+                        {f}
+                      </span>
+                      <div
+                        style={{
+                          width: '68%',
+                          height: barH,
+                          borderRadius: 6,
+                          background:
+                            f === 0
+                              ? tokens.surfaceContainerHighest
+                              : isPeak
+                                ? `linear-gradient(180deg, ${tokens.primary}, ${tokens.primary}99)`
+                                : `linear-gradient(180deg, ${tokens.primary}BB, ${tokens.primary}55)`,
+                        }}
+                      />
+                      <span style={{ fontSize: '0.64rem', color: tokens.onSurfaceVariant, fontWeight: 700 }}>
+                        {i + 1}ºB
+                      </span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
 
-              <div style={{ fontSize: '0.73rem', color: tokens.onSurfaceVariant }}>
-                {yearAnalytics.topAbsenceSubject ? (
-                  <>
-                    Maior foco:{' '}
-                    <strong style={{ color: tokens.onSurface }}>
-                      {yearAnalytics.topAbsenceSubject.subject.subjectName}
-                    </strong>{' '}
-                    ({yearAnalytics.topAbsenceSubject.totalAbsences}F •{' '}
-                    {yearAnalytics.topAbsenceSubject.absenceSharePercent.toFixed(0)}%)
-                  </>
-                ) : (
-                  '100% de presença em todas as matérias'
-                )}
-              </div>
+            <div
+              style={{
+                fontSize: '0.71rem',
+                color: tokens.onSurfaceVariant,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {yearAnalytics.topAbsenceSubject ? (
+                <>
+                  Foco:{' '}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedSubjectName(yearAnalytics.topAbsenceSubject!.subject.subjectName)
+                    }
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      color: tokens.primary,
+                      fontWeight: 800,
+                      fontSize: 'inherit',
+                      cursor: 'pointer',
+                      textDecoration: 'underline',
+                    }}
+                  >
+                    {yearAnalytics.topAbsenceSubject.subject.subjectName}
+                  </button>{' '}
+                  ({yearAnalytics.topAbsenceSubject.totalAbsences}F •{' '}
+                  {yearAnalytics.topAbsenceSubject.absenceSharePercent.toFixed(0)}%)
+                </>
+              ) : (
+                '100% de presença em todas as matérias'
+              )}
             </div>
           </div>
         </div>
+          </div>
+        </Expandable>
       </section>
 
-      {/* 2. LAYOUT SWITCHER + BIMESTER PILLS + SEARCH & FILTERS */}
+      {/* 2. SLIM TOOLBAR — Just bimesters, search & 1 unified Visualização/Filtros toggle */}
       <section
+        data-no-size-morph
         style={{
           display: 'flex',
           flexDirection: 'column',
           gap: 10,
-          padding: isMaterialYou ? '16px 18px' : '14px 16px',
-          borderRadius: isMaterialYou ? 28 : 12,
+          padding: isMaterialYou ? '10px 14px' : '10px 12px',
+          borderRadius: isMaterialYou ? 24 : 12,
           backgroundColor: `${tokens.surfaceContainerLow}CC`,
           backdropFilter: 'blur(16px) saturate(150%)',
           WebkitBackdropFilter: 'blur(16px) saturate(150%)',
           border: `1px solid ${tokens.outlineVariant}`,
         }}
       >
-        {/* Top Row: User-Selectable Layout Switcher */}
         <div
           style={{
             display: 'flex',
             flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 10,
+            gap: 8,
           }}
         >
-          <span
-            style={{
-              fontSize: '0.75rem',
-              fontWeight: 800,
-              color: tokens.primary,
-              textTransform: 'uppercase',
-              letterSpacing: '0.04em',
+          <EnhancedConnectedButtonGroup<BimesterViewMode>
+            wrap={true}
+            value={viewMode}
+            onChange={(mode) => {
+              setViewMode(mode);
+              if (mode === 'compare') {
+                setLayoutMode('comparative');
+              }
             }}
-          >
-            Modo de Exibição do Boletim
-          </span>
-
-          <EnhancedConnectedButtonGroup<BoletimLayoutMode>
-            value={layoutMode}
-            onChange={setLayoutMode}
             options={[
-              {
-                value: 'cards',
-                label: 'Cards',
-                icon: <Rows3 size={15} />,
-              },
-              {
-                value: 'table',
-                label: 'Tabela',
-                icon: <Table2 size={15} />,
-              },
-              {
-                value: 'grid',
-                label: 'Grade Compacta',
-                icon: <LayoutGrid size={15} />,
-              },
-              {
-                value: 'comparative',
-                label: 'Raio-X (Você vs Sala)',
-                icon: <BarChart3 size={15} />,
-              },
+              { value: 'overview', label: 'Ano Todo' },
+              { value: '1', label: '1ºB' },
+              { value: '2', label: '2ºB' },
+              { value: '3', label: '3ºB' },
+              { value: '4', label: '4ºB' },
+              ...(yearAnalytics.recoveryOrBelowSixCount > 0
+                ? [
+                    {
+                      value: 'recovery' as const,
+                      label: 'Rec.',
+                      badge: yearAnalytics.recoveryOrBelowSixCount,
+                    },
+                  ]
+                : []),
             ]}
           />
-        </div>
 
-        {/* Bimester / Filter Mode Connected Pills */}
-        <EnhancedConnectedButtonGroup<BimesterViewMode>
-          value={viewMode}
-          onChange={(mode) => {
-            setViewMode(mode);
-            if (mode === 'compare') {
-              setLayoutMode('comparative');
-            }
-          }}
-          options={[
-            { value: 'overview', label: 'Visão Geral (4 Bim.)' },
-            { value: '1', label: '1º Bimestre' },
-            { value: '2', label: '2º Bimestre' },
-            { value: '3', label: '3º Bimestre' },
-            { value: '4', label: '4º Bimestre' },
-            { value: 'compare', label: 'Ranking vs Sala' },
-            {
-              value: 'recovery',
-              label: 'Recuperações',
-              badge: yearAnalytics.recoveryOrBelowSixCount,
-            },
-          ]}
-        />
-
-        {/* Search Input + Quick Filters + Advanced Filter Toggle */}
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 10,
-          }}
-        >
           <div
             style={{
-              flex: '1 1 240px',
               display: 'flex',
+              flexWrap: 'wrap',
               alignItems: 'center',
-              gap: 10,
-              height: isMaterialYou ? 42 : 36,
-              padding: '0 14px',
-              borderRadius: isMaterialYou ? 999 : 8,
-              backgroundColor: isMaterialYou ? tokens.surfaceContainerHigh : tokens.surfaceContainer,
-              border: `1px solid ${tokens.outlineVariant}`,
+              gap: 8,
+              flex: '1 1 240px',
+              justifyContent: 'flex-end',
             }}
           >
-            <Search size={16} color={isMaterialYou ? tokens.primary : tokens.onSurfaceVariant} />
-            <input
-              type="text"
-              placeholder="Buscar disciplina (sem acento: fisica, matematica, redes...)"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+            <div
               style={{
-                flex: 1,
-                border: 'none',
-                outline: 'none',
-                background: 'transparent',
-                color: tokens.onSurface,
-                fontSize: '0.85rem',
+                flex: '1 1 190px',
+                maxWidth: 320,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                height: 36,
+                padding: '0 12px',
+                borderRadius: isMaterialYou ? 999 : 8,
+                backgroundColor: isMaterialYou ? tokens.surfaceContainerHigh : tokens.surfaceContainer,
+                border: `1px solid ${tokens.outlineVariant}`,
               }}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
+            >
+              <Search size={15} color={isMaterialYou ? tokens.primary : tokens.onSurfaceVariant} />
+              <input
+                type="text"
+                placeholder="Buscar (ex: mat, fisd, historf)..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
                 style={{
-                  background: 'transparent',
+                  flex: 1,
+                  minWidth: 0,
                   border: 'none',
-                  color: tokens.onSurfaceVariant,
-                  cursor: 'pointer',
-                  display: 'flex',
+                  outline: 'none',
+                  background: 'transparent',
+                  color: tokens.onSurface,
+                  fontSize: '0.83rem',
                 }}
-              >
-                <X size={16} />
-              </button>
-            )}
-          </div>
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: tokens.onSurfaceVariant,
+                    cursor: 'pointer',
+                    display: 'flex',
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <EnhancedMorphButton
-              size="sm"
-              variant={onlyBelowClassAvg ? 'filled' : 'tonal'}
-              icon={<Users size={14} />}
-              onClick={() => setOnlyBelowClassAvg((v) => !v)}
-            >
-              Abaixo da M.T.
-            </EnhancedMorphButton>
-
-            <EnhancedMorphButton
-              size="sm"
-              variant={minGradeFilter === 6 ? 'filled' : 'tonal'}
-              icon={<CheckCircle2 size={14} />}
-              onClick={() => setMinGradeFilter((prev) => (prev === 6 ? 0 : 6))}
-            >
-              M.B. &gt;= 6,0
-            </EnhancedMorphButton>
+            {/* Display Mode Switcher right next to Search (persists as default!) */}
+            <EnhancedConnectedButtonGroup<BoletimLayoutMode>
+              wrap={true}
+              value={layoutMode}
+              onChange={setLayoutMode}
+              options={[
+                { value: 'cards', label: 'Cards', icon: <Rows3 size={14} /> },
+                { value: 'table', label: 'Tabela', icon: <Table2 size={14} /> },
+                { value: 'grid', label: 'Grade', icon: <LayoutGrid size={14} /> },
+                { value: 'comparative', label: 'Raio-X', icon: <BarChart3 size={14} /> },
+              ]}
+            />
 
             <EnhancedMorphButton
               size="sm"
@@ -1619,7 +1965,7 @@ export const BoletimScreen: React.FC<{
               icon={<SlidersHorizontal size={14} />}
               onClick={() => setShowAdvancedFilterMenu((prev) => !prev)}
             >
-              Filtragem Avançada
+              Filtros
               {activeAdvancedFilterCount > 0 ? ` (${activeAdvancedFilterCount})` : ''}
             </EnhancedMorphButton>
 
@@ -1636,13 +1982,13 @@ export const BoletimScreen: React.FC<{
           </div>
         </div>
 
-        {/* Deep Multi-Criteria Advanced Filter Drawer */}
+        {/* Unified View Mode + Quick Toggles + Deep Filters Drawer (Collapsed by default!) */}
         <Expandable open={showAdvancedFilterMenu}>
           <div
             style={{
-              marginTop: 4,
+              marginTop: 2,
               padding: '16px 18px',
-              borderRadius: 24,
+              borderRadius: isMaterialYou ? 22 : 12,
               backgroundColor: tokens.surfaceContainer,
               border: `1px solid ${tokens.outlineVariant}`,
               display: 'flex',
@@ -1650,6 +1996,82 @@ export const BoletimScreen: React.FC<{
               gap: 14,
             }}
           >
+            {/* Layout Switcher + Quick Filter Shortcuts cleanly housed here */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                paddingBottom: 12,
+                borderBottom: `1px solid ${tokens.outlineVariant}`,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: '0.73rem',
+                    fontWeight: 800,
+                    color: tokens.primary,
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                  }}
+                >
+                  Formato do Boletim
+                </span>
+                <EnhancedConnectedButtonGroup<BoletimLayoutMode>
+                  wrap={true}
+                  value={layoutMode}
+                  onChange={setLayoutMode}
+                  options={[
+                    { value: 'cards', label: 'Cards', icon: <Rows3 size={14} /> },
+                    { value: 'table', label: 'Tabela', icon: <Table2 size={14} /> },
+                    { value: 'grid', label: 'Grade', icon: <LayoutGrid size={14} /> },
+                    { value: 'comparative', label: 'Raio-X', icon: <BarChart3 size={14} /> },
+                  ]}
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <EnhancedMorphButton
+                  size="sm"
+                  variant={onlyBelowClassAvg ? 'filled' : 'tonal'}
+                  icon={<Users size={14} />}
+                  onClick={() => setOnlyBelowClassAvg((v) => !v)}
+                >
+                  Abaixo da M.T.
+                </EnhancedMorphButton>
+
+                <EnhancedMorphButton
+                  size="sm"
+                  variant={minGradeFilter === 6 ? 'filled' : 'tonal'}
+                  icon={<CheckCircle2 size={14} />}
+                  onClick={() => setMinGradeFilter((prev) => (prev === 6 ? 0 : 6))}
+                >
+                  M.B. &gt;= 6,0
+                </EnhancedMorphButton>
+
+                <EnhancedMorphButton
+                  size="sm"
+                  variant={viewMode === 'compare' ? 'filled' : 'tonal'}
+                  icon={<BarChart3 size={14} />}
+                  onClick={() => {
+                    setViewMode('compare');
+                    setLayoutMode('comparative');
+                  }}
+                >
+                  Ranking vs Sala
+                </EnhancedMorphButton>
+              </div>
+            </div>
+
             <div
               style={{
                 display: 'flex',
@@ -1665,10 +2087,10 @@ export const BoletimScreen: React.FC<{
                   style={{
                     fontFamily: 'Outfit, sans-serif',
                     fontWeight: 800,
-                    fontSize: '0.92rem',
+                    fontSize: '0.9rem',
                   }}
                 >
-                  Menu de Filtragem Profunda & Ordenação
+                  Filtros Profundos & Ordenação
                 </span>
                 <span
                   style={{
@@ -2190,6 +2612,296 @@ export const BoletimScreen: React.FC<{
         </section>
       )}
 
+      {/* 3.5. CUSTOM SLICE ANALYTICS (Recolhível/Expansível — Evolução & Comparação Multi-Turma/Ano) */}
+      {token && activeYear.grades.length > 0 && (
+        <section
+          data-no-size-morph
+          style={{
+            borderRadius: isMaterialYou ? 26 : 12,
+            padding: '14px 18px',
+            backgroundColor: tokens.surfaceContainerLow,
+            border: `1px solid ${tokens.outlineVariant}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setShowCustomAnalytics((v) => !v)}
+            style={{
+              width: '100%',
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              cursor: 'pointer',
+              color: tokens.onSurface,
+              font: 'inherit',
+              textAlign: 'left',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <BarChart3 size={18} color={tokens.primary} />
+              <div>
+                <div style={{ fontWeight: 800, fontSize: '0.92rem' }}>
+                  Análise Personalizada (Evolução &amp; Comparação)
+                </div>
+                <div style={{ fontSize: '0.74rem', color: tokens.onSurfaceVariant }}>
+                  Selecione matérias e bimestres para comparar sua evolução com outras turmas e anos (sem expor dados individuais)
+                </div>
+              </div>
+            </div>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: tokens.primary,
+              }}
+            >
+              {showCustomAnalytics ? 'Recolher' : 'Expandir'}
+              {showCustomAnalytics ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+            </span>
+          </button>
+
+          <Expandable open={showCustomAnalytics}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 4 }}>
+              {/* Subject & Bimester Picker */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 800, color: tokens.primary, textTransform: 'uppercase' }}>
+                    Matérias selecionadas ({customSubjects.length}/{activeYear.grades.length})
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={() => setCustomSubjects(activeYear.grades.map((g) => g.subjectName))}
+                      style={{
+                        padding: '3px 9px',
+                        borderRadius: 999,
+                        border: `1px solid ${tokens.outlineVariant}`,
+                        backgroundColor: tokens.surfaceContainer,
+                        color: tokens.onSurface,
+                        fontSize: '0.71rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Selecionar todas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomSubjects([])}
+                      style={{
+                        padding: '3px 9px',
+                        borderRadius: 999,
+                        border: `1px solid ${tokens.outlineVariant}`,
+                        backgroundColor: tokens.surfaceContainer,
+                        color: tokens.onSurfaceVariant,
+                        fontSize: '0.71rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {activeYear.grades.map((g) => {
+                    const active = customSubjects.includes(g.subjectName);
+                    return (
+                      <button
+                        key={g.subjectName}
+                        type="button"
+                        onClick={() =>
+                          setCustomSubjects((prev) =>
+                            prev.includes(g.subjectName)
+                              ? prev.filter((s) => s !== g.subjectName)
+                              : [...prev, g.subjectName]
+                          )
+                        }
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          border: `1px solid ${active ? tokens.primary : tokens.outlineVariant}`,
+                          backgroundColor: active ? tokens.primaryContainer : tokens.surfaceContainer,
+                          color: active ? tokens.onPrimaryContainer : tokens.onSurfaceVariant,
+                          fontSize: '0.73rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {g.subjectName}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 800, color: tokens.onSurfaceVariant, marginRight: 4 }}>
+                    Bimestres:
+                  </span>
+                  {[1, 2, 3, 4].map((b) => {
+                    const active = customBimesters.includes(b);
+                    return (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() =>
+                          setCustomBimesters((prev) =>
+                            prev.includes(b) ? prev.filter((x) => x !== b) : [...prev, b].sort()
+                          )
+                        }
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          border: `1px solid ${active ? tokens.primary : tokens.outlineVariant}`,
+                          backgroundColor: active ? tokens.secondaryContainer : tokens.surfaceContainer,
+                          color: active ? tokens.onSecondaryContainer : tokens.onSurfaceVariant,
+                          fontSize: '0.73rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {b}ºB
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Results */}
+              {customAnalyticsLoading && !customAnalytics ? (
+                <div style={{ fontSize: '0.8rem', color: tokens.onSurfaceVariant, padding: '8px 0' }}>
+                  Calculando métricas comparativas...
+                </div>
+              ) : customAnalytics ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ padding: '10px 12px', borderRadius: 14, backgroundColor: tokens.surfaceContainer }}>
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.onSurfaceVariant }}>
+                        Média no recorte
+                      </div>
+                      <div style={{ fontSize: '1.15rem', fontWeight: 900, color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                        {customAnalytics.my_avg !== null ? customAnalytics.my_avg.toFixed(2) : '—'}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>
+                        {customAnalytics.my_delta_vs_class !== null
+                          ? `${customAnalytics.my_delta_vs_class >= 0 ? '+' : ''}${customAnalytics.my_delta_vs_class.toFixed(2)} vs M.T.`
+                          : 'Sem M.T. pareada'}
+                      </div>
+                    </div>
+
+                    <div style={{ padding: '10px 12px', borderRadius: 14, backgroundColor: tokens.surfaceContainer }}>
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.onSurfaceVariant }}>
+                        Evolução no recorte
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '1.15rem',
+                          fontWeight: 900,
+                          color:
+                            customAnalytics.evolution_delta === null
+                              ? tokens.onSurfaceVariant
+                              : customAnalytics.evolution_delta >= 0
+                                ? tokens.gradeSuccess
+                                : tokens.error,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {customAnalytics.evolution_delta !== null
+                          ? `${customAnalytics.evolution_delta >= 0 ? '+' : ''}${customAnalytics.evolution_delta.toFixed(2)}`
+                          : '—'}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>
+                        Último bimestre vs anterior
+                      </div>
+                    </div>
+
+                    <div style={{ padding: '10px 12px', borderRadius: 14, backgroundColor: tokens.surfaceContainer }}>
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.onSurfaceVariant }}>
+                        Posição na sua turma
+                      </div>
+                      <div style={{ fontSize: '1.15rem', fontWeight: 900, color: tokens.onSurface, fontVariantNumeric: 'tabular-nums' }}>
+                        {customAnalytics.same_class_top_pct !== null
+                          ? `Top ${customAnalytics.same_class_top_pct.toFixed(0)}%`
+                          : '—'}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>
+                        Entre {customAnalytics.same_class_total} alunos
+                      </div>
+                    </div>
+
+                    <div style={{ padding: '10px 12px', borderRadius: 14, backgroundColor: tokens.surfaceContainer }}>
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, color: tokens.onSurfaceVariant }}>
+                        Todo o CTI ({customAnalytics.school_year})
+                      </div>
+                      <div style={{ fontSize: '1.15rem', fontWeight: 900, color: tokens.onSurface, fontVariantNumeric: 'tabular-nums' }}>
+                        {customAnalytics.same_year_school_top_pct !== null
+                          ? `Top ${customAnalytics.same_year_school_top_pct.toFixed(0)}%`
+                          : '—'}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>
+                        Média CTI: {customAnalytics.same_year_school_avg?.toFixed(2) ?? '—'} ({customAnalytics.same_year_school_total} alunos)
+                      </div>
+                    </div>
+                  </div>
+
+                  {customAnalytics.cross_year_stats.length > 0 && (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 14,
+                        backgroundColor: tokens.surfaceContainer,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: '0.71rem', fontWeight: 800, color: tokens.primary, textTransform: 'uppercase' }}>
+                        Comparação com outros anos letivos (mesmas matérias)
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                        {customAnalytics.cross_year_stats.map((yr) => (
+                          <div
+                            key={yr.school_year}
+                            style={{
+                              padding: '6px 10px',
+                              borderRadius: 10,
+                              backgroundColor: tokens.surfaceContainerHigh,
+                              fontSize: '0.75rem',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            <strong>{yr.school_year}:</strong> média {yr.school_avg.toFixed(2)}
+                            {yr.my_percentile_in_year !== null ? ` • você seria Top ${yr.my_percentile_in_year.toFixed(0)}%` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </Expandable>
+        </section>
+      )}
+
       {/* 4. CENTERED VIEWPORT PORTAL FOR SUBJECT DETAILS MODAL */}
       {selectedAnalysis && (
         <SubjectDetailsModal
@@ -2199,6 +2911,10 @@ export const BoletimScreen: React.FC<{
           originEl={subjectOriginRef.current}
           onClose={() => setSelectedSubjectName(null)}
         />
+      )}
+
+      {showTransparency && (
+        <BoletimTransparencyModal onClose={() => setShowTransparency(false)} />
       )}
     </div>
   );

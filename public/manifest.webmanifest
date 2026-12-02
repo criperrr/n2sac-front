@@ -1,18 +1,45 @@
 {
+  "id": "/",
   "name": "n²sac",
   "short_name": "n²sac",
   "description": "CTI • Colégio Técnico Industrial UNESP Bauru",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#111214",
   "theme_color": "#111214",
   "orientation": "portrait-primary",
+  "prefer_related_applications": true,
+  "related_applications": [
+    {
+      "platform": "play",
+      "id": "com.cti.n2sac"
+    }
+  ],
   "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
     {
       "src": "/logo.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

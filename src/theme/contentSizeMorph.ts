@@ -302,6 +302,7 @@ export function installContentSizeMorph(root: HTMLElement = document.body): void
   };
 
   const mutationObserver = new MutationObserver((records) => {
+    if (document.documentElement.classList.contains('nsac-theme-ripple')) return;
     const starts = new Set<HTMLElement>();
     for (const record of records) {
       if (record.type === 'childList') {
