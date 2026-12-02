@@ -1,6 +1,6 @@
 import type { AllYearsResponse, RecoveryStatusCode } from '../api/types';
 import type { GradePushHighlight } from '../notifications/pushService';
-import { isBimesterPosted, normalizeYearInfo } from '../screens/BoletimScreen';
+import { isBimesterPosted, normalizeYearInfo } from './boletimHelpers';
 import { stripAccents } from './subjectIcons';
 
 const STORAGE_PREFIX = 'n2sac_seen_grades_v1:';
@@ -27,19 +27,33 @@ export function gradeHighlightKey(subject: string, bimester: number, year: numbe
   return `${year}|${stripAccents(subject)}|${bimester}`;
 }
 
+const snapshotMemoryCache = new Map<number, SeenGradesSnapshot | null>();
+
 function loadSnapshot(accountId: number): SeenGradesSnapshot | null {
+  if (snapshotMemoryCache.has(accountId)) {
+    return snapshotMemoryCache.get(accountId) ?? null;
+  }
   try {
     const raw = localStorage.getItem(storageKey(accountId));
-    if (!raw) return null;
+    if (!raw) {
+      snapshotMemoryCache.set(accountId, null);
+      return null;
+    }
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    return parsed as SeenGradesSnapshot;
+    if (!parsed || typeof parsed !== 'object') {
+      snapshotMemoryCache.set(accountId, null);
+      return null;
+    }
+    const snap = parsed as SeenGradesSnapshot;
+    snapshotMemoryCache.set(accountId, snap);
+    return snap;
   } catch {
     return null;
   }
 }
 
 function saveSnapshot(accountId: number, snapshot: SeenGradesSnapshot): void {
+  snapshotMemoryCache.set(accountId, snapshot);
   try {
     localStorage.setItem(storageKey(accountId), JSON.stringify(snapshot));
   } catch {

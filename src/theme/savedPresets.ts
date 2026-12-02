@@ -3,6 +3,12 @@ import type { MonetSchemeStyle } from './materialYou';
 const SAVED_PRESETS_KEY = 'nsac_saved_monet_presets_v1';
 const CHANGE_EVENT = 'nsac:saved-monet-presets-changed';
 
+export interface SavedPresetSwatch {
+  primary: string;
+  secondary: string;
+  tertiary: string;
+}
+
 export interface SavedMonetPreset {
   id: string;
   name: string;
@@ -14,15 +20,38 @@ export interface SavedMonetPreset {
   monetToneShift: number;
   monetHarmonizeGrades: boolean;
   createdAt: string;
+  previewLight?: SavedPresetSwatch;
+  previewDark?: SavedPresetSwatch;
+}
+
+let presetsMemoryCache: SavedMonetPreset[] | null = null;
+let presetsStorageListenerBound = false;
+
+function ensurePresetsStorageSync(): void {
+  if (presetsStorageListenerBound || typeof window === 'undefined') return;
+  presetsStorageListenerBound = true;
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === null || ev.key === SAVED_PRESETS_KEY) {
+      presetsMemoryCache = null;
+    }
+  });
 }
 
 export function loadSavedMonetPresets(): SavedMonetPreset[] {
+  ensurePresetsStorageSync();
+  if (presetsMemoryCache !== null) return presetsMemoryCache;
   try {
     const raw = localStorage.getItem(SAVED_PRESETS_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      presetsMemoryCache = [];
+      return presetsMemoryCache;
+    }
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    if (!Array.isArray(parsed)) {
+      presetsMemoryCache = [];
+      return presetsMemoryCache;
+    }
+    presetsMemoryCache = parsed.filter(
       (p): p is SavedMonetPreset =>
         Boolean(p) &&
         typeof p.id === 'string' &&
@@ -30,12 +59,15 @@ export function loadSavedMonetPresets(): SavedMonetPreset[] {
         typeof p.seedHex === 'string' &&
         typeof p.paletteStyle === 'string'
     );
+    return presetsMemoryCache;
   } catch {
-    return [];
+    presetsMemoryCache = [];
+    return presetsMemoryCache;
   }
 }
 
 function writeSavedMonetPresets(list: SavedMonetPreset[]): void {
+  presetsMemoryCache = list;
   try {
     localStorage.setItem(SAVED_PRESETS_KEY, JSON.stringify(list));
   } catch {
@@ -81,6 +113,8 @@ export function addOrBumpSavedMonetPreset(
       ...existing,
       name: trimmedName || existing.name,
       createdAt: new Date().toISOString(),
+      ...(input.previewLight ? { previewLight: input.previewLight } : {}),
+      ...(input.previewDark ? { previewDark: input.previewDark } : {}),
     };
     const next = [updated, ...list.filter((_, i) => i !== existingIdx)];
     writeSavedMonetPresets(next);
@@ -99,10 +133,44 @@ export function addOrBumpSavedMonetPreset(
     monetToneShift: input.monetToneShift,
     monetHarmonizeGrades: input.monetHarmonizeGrades,
     createdAt: new Date().toISOString(),
+    ...(input.previewLight ? { previewLight: input.previewLight } : {}),
+    ...(input.previewDark ? { previewDark: input.previewDark } : {}),
   };
 
   writeSavedMonetPresets([preset, ...list].slice(0, 50));
   return preset;
+}
+
+/**
+ * Persists computed light/dark swatches for legacy presets into localStorage
+ * WITHOUT dispatching CHANGE_EVENT (prevents redundant re-render loops).
+ */
+export function patchSavedPresetPreviewsSilently(
+  updates: Record<string, { previewLight?: SavedPresetSwatch; previewDark?: SavedPresetSwatch }>
+): void {
+  const keys = Object.keys(updates);
+  if (keys.length === 0) return;
+  const list = loadSavedMonetPresets();
+  let changed = false;
+  const next = list.map((p) => {
+    const patch = updates[p.id];
+    if (!patch) return p;
+    const nextLight = patch.previewLight ?? p.previewLight;
+    const nextDark = patch.previewDark ?? p.previewDark;
+    if (nextLight === p.previewLight && nextDark === p.previewDark) return p;
+    changed = true;
+    return {
+      ...p,
+      ...(nextLight ? { previewLight: nextLight } : {}),
+      ...(nextDark ? { previewDark: nextDark } : {}),
+    };
+  });
+  if (!changed) return;
+  try {
+    localStorage.setItem(SAVED_PRESETS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 export function renameSavedMonetPreset(id: string, nextName: string): SavedMonetPreset[] {

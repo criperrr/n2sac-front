@@ -13,10 +13,12 @@ import type { AppPushEventDetail, GradePushHighlight } from '../notifications/pu
 import {
   analyzeSubject,
   normalizeYearInfo,
+  type SubjectAcademicAnalysis,
+} from '../utils/boletimHelpers';
+import {
   SubjectDetailsModal,
   SubjectEvolutionMiniChart,
-  type SubjectAcademicAnalysis,
-} from '../screens/BoletimScreen';
+} from './boletim/SubjectDetailsModal';
 import { ExpressiveModal, MetricTile, ModalHeader } from './expressive/ExpressiveModal';
 import {
   AnimatedNumber,

@@ -1,3 +1,5 @@
+import type { PaletteStyle } from '../theme/materialYou';
+
 export type RecoveryStatusCode = 'SAT' | 'INS' | 'NC' | 'NAC';
 
 export type RecoveryMessage =
@@ -480,6 +482,37 @@ export interface AccountConnectionsPayload {
   max_connections: number;
 }
 
+export type ProfileThemeSource = 'theme' | 'banner' | 'avatar';
+
+export interface ProfileThemePayload {
+  v?: number;
+  name?: string | null;
+  seed_hex: string;
+  palette_style: PaletteStyle;
+  contrast_level: number;
+  chroma_scale: number;
+  hue_shift: number;
+  tone_shift: number;
+  harmonize_grades: boolean;
+}
+
+export interface UpdateUserProfileInput {
+  display_name?: string | null;
+  bio?: string | null;
+  accent_hex?: string | null;
+  avatar_data_url?: string | null;
+  banner_data_url?: string | null;
+  theme_enabled?: boolean;
+  theme_source?: ProfileThemeSource | null;
+  profile_theme?: ProfileThemePayload | null;
+  allow_theme_copy?: boolean;
+}
+
+export interface ProfileThemeCopyResponse {
+  copied: boolean;
+  theme_copies_count: number;
+}
+
 /** `GET /api/v1/profiles/{account_id}`: a classmate's public profile. */
 export interface PublicProfile {
   account_id: number;
@@ -490,6 +523,9 @@ export interface PublicProfile {
   class_code: string;
   bio: string | null;
   accent_hex?: string | null;
+  profile_theme?: ProfileThemePayload | null;
+  allow_theme_copy?: boolean;
+  theme_copies_count?: number;
   avatar_url: string | null;
   banner_url: string | null;
   followers_count?: number;
@@ -500,6 +536,8 @@ export interface PublicProfile {
   relationship?: RelationshipStatus;
   connections?: PublicConnection[];
 }
+
+export type PublicProfileResponse = PublicProfile;
 
 export interface SocialUserSummary {
   account_id: number;

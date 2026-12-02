@@ -15,8 +15,11 @@ ENV VITE_BUILD_ID=${VITE_BUILD_ID}
 ENV VITE_GIPHY_API_KEY=${VITE_GIPHY_API_KEY}
 RUN npm run build
 
-FROM nginx:1.27-alpine AS runtime
+FROM nginx:1.31-alpine AS runtime
 RUN sed -i 's/worker_processes  auto;/worker_processes  2;/' /etc/nginx/nginx.conf
+COPY deploy/security-headers.conf /etc/nginx/security-headers.conf
+COPY deploy/security-headers-html.conf /etc/nginx/security-headers-html.conf
+COPY deploy/api-cors.conf /etc/nginx/api-cors.conf
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=web-builder /app/dist /usr/share/nginx/html
 EXPOSE 8080

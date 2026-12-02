@@ -1,6 +1,6 @@
 import { ProfileViewerProvider } from './components/profile/ProfileViewer';
+import { ThemeTrialBar } from './components/ThemeTrialBar';
 import { PushedPage } from './components/expressive/PushedPage';
-import { GradeNotificationModal } from './components/GradeNotificationModal';
 import { PushOnboardingModal } from './components/PushOnboardingModal';
 import {
   markSharePromptShown,
@@ -12,7 +12,6 @@ import {
   hasSeenGoogleNamePrompt,
   markGoogleNamePromptSeen,
 } from './components/GoogleNamePromptModal';
-import { FeedbackQuickHubModal, FeedbackSettingsSection } from './components/settings/FeedbackSettings';
 import { QuickSurveyBanner } from './components/survey/QuickSurveyBanner';
 import {
   trackFeatureUsage,
@@ -21,7 +20,6 @@ import {
   trackScreenChange,
   updateUsageAccountPrefs,
 } from './telemetry/usageTelemetry';
-import { NotificationSettingsSection } from './components/settings/NotificationSettings';
 import {
   consumeNativeAccumulatedGrades,
   consumePendingAppPushOpen,
@@ -35,7 +33,7 @@ import {
   mergeGradeHighlights,
   seedSeenGradesIfMissing,
 } from './utils/seenGrades';
-import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   checkServerHealth,
   fetchAccountProfile,
@@ -70,6 +68,7 @@ import {
 } from './components/ExpressiveNavigation';
 import { RankingConsentModal } from './components/RankingConsentModal';
 import { MorphingLoadingState } from './components/expressive/ShapeMorph';
+import { prefersReducedMotion } from './theme/motion';
 import { FreezeThemeContext, useM3Theme } from './theme/ThemeContext';
 import { useBackLayer } from './navigation/backStack';
 import { useTabSwipeGesture } from './navigation/useTabSwipeGesture';
@@ -93,6 +92,14 @@ const loadAdaptiveStudioScreen = () =>
   import('./screens/AdaptiveStudioScreen').then((m) => ({ default: m.AdaptiveStudioScreen }));
 const loadLoginScreen = () =>
   import('./screens/LoginScreen').then((m) => ({ default: m.LoginScreen }));
+const loadGradeNotificationModal = () =>
+  import('./components/GradeNotificationModal').then((m) => ({ default: m.GradeNotificationModal }));
+const loadNotificationSettingsSection = () =>
+  import('./components/settings/NotificationSettings').then((m) => ({ default: m.NotificationSettingsSection }));
+const loadFeedbackSettingsSection = () =>
+  import('./components/settings/FeedbackSettings').then((m) => ({ default: m.FeedbackSettingsSection }));
+const loadFeedbackQuickHubModal = () =>
+  import('./components/settings/FeedbackSettings').then((m) => ({ default: m.FeedbackQuickHubModal }));
 
 const BoletimScreen = lazy(loadBoletimScreen);
 const TurmaScreen = lazy(loadTurmaScreen);
@@ -102,6 +109,10 @@ const SentinelaScreen = lazy(loadSentinelaScreen);
 const ProfileScreen = lazy(loadProfileScreen);
 const AdaptiveStudioScreen = lazy(loadAdaptiveStudioScreen);
 const LoginScreen = lazy(loadLoginScreen);
+const GradeNotificationModal = lazy(loadGradeNotificationModal);
+const NotificationSettingsSection = lazy(loadNotificationSettingsSection);
+const FeedbackSettingsSection = lazy(loadFeedbackSettingsSection);
+const FeedbackQuickHubModal = lazy(loadFeedbackQuickHubModal);
 
 const MANUAL_REFRESH_COOLDOWN_SECS = 60;
 
@@ -110,16 +121,54 @@ export const App: React.FC = () => {
   const isOnline = useOnlineStatus();
   const prevOnlineRef = useRef<boolean>(isOnline);
   const offlineWarmupAccountRef = useRef<number | null>(null);
-  const [session, setSession] = useState<LoginResponse | null>(() => loadStoredSession());
+
+  // Single consolidated synchronous boot read: avoids 11x loadStoredSession() + 6x boletim JSON.parse.
+  const bootRef = useRef<{
+    session: LoginResponse | null;
+    boletimCache: ReturnType<typeof loadCachedResource<AllYearsResponse>> | null;
+    fichas: FichaAvaliacaoEntry[];
+    atrasos: AtrasoRecord[];
+    saidas: SaidaRecord[];
+    homeInfo: HomeInfo | null;
+  } | null>(null);
+  if (bootRef.current === null) {
+    const storedSession = loadStoredSession();
+    bootRef.current = {
+      session: storedSession,
+      boletimCache: storedSession
+        ? loadCachedResource<AllYearsResponse>('boletim', storedSession.account_id)
+        : null,
+      fichas: storedSession
+        ? loadCachedResource<FichaAvaliacaoEntry[]>('ficha_list', storedSession.account_id)?.data ?? []
+        : [],
+      atrasos: storedSession
+        ? loadCachedResource<AtrasoRecord[]>('atrasos', storedSession.account_id)?.data ?? []
+        : [],
+      saidas: storedSession
+        ? loadCachedResource<SaidaRecord[]>('saidas', storedSession.account_id)?.data ?? []
+        : [],
+      homeInfo: storedSession
+        ? loadCachedResource<HomeInfo>('home', storedSession.account_id)?.data ?? null
+        : null,
+    };
+  }
+  const boot = bootRef.current;
+
+  const [session, setSession] = useState<LoginResponse | null>(boot.session);
   const [activeTab, setActiveTab] = useState<AppTabId>('boletim');
   // Configurações & Alertas/Sentinela are pages pushed above the current tab, so the active
   // tab (Turma, Ranking, Frequência, Perfil, Boletim) stays mounted underneath and pressing
   // Back ALWAYS returns straight to where the user was.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsExiting, setSettingsExiting] = useState(false);
+  const [monetStudioOpen, setMonetStudioOpen] = useState(false);
+  const [monetStudioExiting, setMonetStudioExiting] = useState(false);
+  const [settingsBelowFoldReady, setSettingsBelowFoldReady] = useState(false);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<
     'discord' | 'notifications' | 'feedback' | 'personalization' | null
   >(null);
   const [sentinelaOpen, setSentinelaOpen] = useState(false);
+  const [sentinelaExiting, setSentinelaExiting] = useState(false);
   const [feedbackHub, setFeedbackHub] = useState<{ open: boolean; kind: FeedbackKind | null }>({
     open: false,
     kind: null,
@@ -137,7 +186,156 @@ export const App: React.FC = () => {
    */
   const [pageEntry, setPageEntry] = useState<
     'vt' | 'css' | 'axis-x-forward' | 'axis-x-backward' | 'swipe-next' | 'swipe-prev' | 'none'
-  >('css');
+  >('none');
+  const pageAnimRef = useRef<Animation | null>(null);
+  const isFirstTabPaintRef = useRef(true);
+
+  const isLowEndDevice =
+    typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
+  // Smooth non-flashing tab transition on a persistent container (no unmount flash, no opacity: 0 blank frame).
+  useLayoutEffect(() => {
+    if (isFirstTabPaintRef.current) {
+      isFirstTabPaintRef.current = false;
+      return;
+    }
+    const el = tabSurfaceRef.current;
+    if (!el) return;
+    pageAnimRef.current?.cancel();
+    pageAnimRef.current = null;
+    if (pageEntry === 'vt' || pageEntry === 'none' || isLowEndDevice || prefersReducedMotion()) {
+      return;
+    }
+    let keyframes: Keyframe[];
+    let duration = 220;
+    if (pageEntry === 'swipe-next') {
+      keyframes = [
+        { opacity: 0.65, transform: 'translate3d(18%, 0, 0)' },
+        { opacity: 1, transform: 'none' },
+      ];
+      duration = 200;
+    } else if (pageEntry === 'swipe-prev') {
+      keyframes = [
+        { opacity: 0.65, transform: 'translate3d(-18%, 0, 0)' },
+        { opacity: 1, transform: 'none' },
+      ];
+      duration = 200;
+    } else if (pageEntry === 'axis-x-forward') {
+      keyframes = [
+        { opacity: 0.7, transform: 'translate3d(20px, 0, 0)' },
+        { opacity: 1, transform: 'none' },
+      ];
+      duration = 240;
+    } else if (pageEntry === 'axis-x-backward') {
+      keyframes = [
+        { opacity: 0.7, transform: 'translate3d(-20px, 0, 0)' },
+        { opacity: 1, transform: 'none' },
+      ];
+      duration = 240;
+    } else {
+      keyframes = [
+        { opacity: 0.78, transform: 'translate3d(0, 6px, 0)' },
+        { opacity: 1, transform: 'none' },
+      ];
+      duration = 190;
+    }
+    if (typeof el.animate === 'function') {
+      const anim = el.animate(keyframes, {
+        duration,
+        easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)',
+      });
+      pageAnimRef.current = anim;
+      anim.onfinish = () => {
+        if (pageAnimRef.current === anim) pageAnimRef.current = null;
+      };
+    }
+  }, [activeTab, pageEntry, isLowEndDevice]);
+
+  // Notify floating micro-widgets (e.g. ThemeTrialBar orb) whenever the visible screen actually changes.
+  // Deduplicates rail tab switches while Settings is closing so the Trial Orb never double-bounces.
+  const currentScreen = monetStudioOpen
+    ? 'monet-studio'
+    : settingsOpen
+      ? 'settings'
+      : sentinelaOpen
+        ? 'sentinela'
+        : activeTab;
+  const lastDispatchedScreenRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastDispatchedScreenRef.current === null) {
+      lastDispatchedScreenRef.current = currentScreen;
+      return;
+    }
+    if (lastDispatchedScreenRef.current === currentScreen) {
+      return;
+    }
+    lastDispatchedScreenRef.current = currentScreen;
+    window.dispatchEvent(new CustomEvent('n2sac:screen-change', { detail: { screen: currentScreen } }));
+  }, [currentScreen]);
+
+  // Unfreeze / unhide the underlying surface as soon as a predictive back gesture starts
+  // or commits on Settings / Sentinela / MonetStudio (preventing old-theme or blank reveal).
+  useEffect(() => {
+    if (!settingsOpen && !sentinelaOpen && !monetStudioOpen) return;
+    const onNativeBack = (ev: Event) => {
+      const phase = (ev as CustomEvent<{ phase?: string }>).detail?.phase;
+      if (!phase) return;
+      const isExiting = phase === 'start' || phase === 'commit';
+      const isCancelled = phase === 'cancel';
+      if (!isExiting && !isCancelled) return;
+      if (monetStudioOpen) {
+        setMonetStudioExiting(isExiting);
+      } else if (settingsOpen) {
+        setSettingsExiting(isExiting);
+      } else if (sentinelaOpen) {
+        setSentinelaExiting(isExiting);
+      }
+    };
+    window.addEventListener('nsac:back', onNativeBack);
+    return () => window.removeEventListener('nsac:back', onNativeBack);
+  }, [settingsOpen, sentinelaOpen, monetStudioOpen]);
+
+  // Single staggered idle preloader of lazy screen chunks after login so tab switches never
+  // stall on chunk download/parse and boot never burst-parses all chunks in one frame.
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    let idleId: number | null = null;
+    let stepTimer: number | null = null;
+    const loaders = [
+      loadRankingScreen,
+      loadTurmaScreen,
+      loadProfileScreen,
+      loadAdaptiveStudioScreen,
+      loadFrequenciaScreen,
+      loadSentinelaScreen,
+    ];
+    let idx = 0;
+    const scheduleNext = () => {
+      if (cancelled || idx >= loaders.length) return;
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(pump, { timeout: 1800 });
+      } else {
+        stepTimer = window.setTimeout(pump, 220);
+      }
+    };
+    const pump = () => {
+      idleId = null;
+      stepTimer = null;
+      if (cancelled || idx >= loaders.length) return;
+      void loaders[idx++]!().catch(() => {});
+      scheduleNext();
+    };
+    const startTimer = window.setTimeout(scheduleNext, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
+      if (stepTimer !== null) window.clearTimeout(stepTimer);
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [session?.account_id]);
 
   useEffect(() => {
     const onOpenFeedback = (ev: Event) => {
@@ -148,30 +346,50 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('n2sac:open-feedback', onOpenFeedback);
   }, []);
 
-  // Preload lazy screen chunks during idle time after first paint so tab transitions
-  // never stall on network chunk fetches or capture a Suspense fallback snapshot.
+  // Defer below-the-fold Settings sections until after the 360ms PushedPage entrance animation
+  // (or immediately when deep-linked via settingsFocusTarget or when the user scrolls).
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void Promise.allSettled([
-        loadBoletimScreen(),
-        loadTurmaScreen(),
-        loadRankingScreen(),
-        loadFrequenciaScreen(),
-        loadSentinelaScreen(),
-        loadProfileScreen(),
-        loadAdaptiveStudioScreen(),
-      ]);
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, []);
+    if (!settingsOpen) {
+      setSettingsBelowFoldReady(false);
+      setSettingsExiting(false);
+      setMonetStudioOpen(false);
+      setMonetStudioExiting(false);
+      return;
+    }
+    if (settingsFocusTarget !== null) {
+      setSettingsBelowFoldReady(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setSettingsBelowFoldReady(true), 380);
+    const onScroll = () => setSettingsBelowFoldReady(true);
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true, once: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('scroll', onScroll, { capture: true });
+    };
+  }, [settingsOpen, settingsFocusTarget]);
+
+  useEffect(() => {
+    if (!monetStudioOpen) {
+      setMonetStudioExiting(false);
+    }
+  }, [monetStudioOpen]);
+
+  useEffect(() => {
+    if (!sentinelaOpen) {
+      setSentinelaExiting(false);
+    }
+  }, [sentinelaOpen]);
 
   // Top-level destinations: back returns to Boletim ONLY when no pushed page or modal is open.
   useBackLayer(
     activeTab !== 'boletim' && !settingsOpen && !sentinelaOpen && !gradeNotifDetail,
     (source) => {
       if (source === 'gesture') {
-        setPageEntry('css');
-        setActiveTab('boletim');
+        startTransition(() => {
+          setPageEntry('none');
+          setActiveTab('boletim');
+        });
       } else {
         selectTab('boletim');
       }
@@ -179,28 +397,31 @@ export const App: React.FC = () => {
     { kind: 'tab', surfaceRef: tabSurfaceRef }
   );
 
-  // M3 transition patterns: live-DOM CSS choreography (no View Transition bitmap snapshot
-  // stretching/squashing when old and new screens have different heights or async data).
+  // M3 transition patterns: live-DOM choreography wrapped in startTransition so Suspense never
+  // unmounts the outgoing tab into a 1-frame empty background flash.
   const navigateTab = useCallback(
     (tab: AppTabId, overrideKind?: ScreenTransition) => {
       if (tab === activeTab) return;
       const kind: ScreenTransition =
         overrideKind ??
         (tab === 'settings' ? 'axis-x-forward' : activeTab === 'settings' ? 'axis-x-backward' : 'fade-through');
-      if (kind === 'axis-x-forward' || kind === 'axis-x-backward') {
-        setPageEntry(kind);
-      } else if (kind === 'swipe-next' || kind === 'swipe-prev') {
-        setPageEntry(kind);
-      } else {
-        setPageEntry('css');
-      }
-      setActiveTab(tab);
+      startTransition(() => {
+        if (kind === 'axis-x-forward' || kind === 'axis-x-backward') {
+          setPageEntry(kind);
+        } else if (kind === 'swipe-next' || kind === 'swipe-prev') {
+          setPageEntry(kind);
+        } else {
+          setPageEntry('css');
+        }
+        setActiveTab(tab);
+      });
     },
     [activeTab]
   );
 
   const openSettingsAt = useCallback(
     (target: 'discord' | 'notifications' | 'feedback' | 'personalization' | null = null) => {
+      setSettingsExiting(false);
       setSettingsFocusTarget(target);
       setSettingsOpen(true);
     },
@@ -247,23 +468,35 @@ export const App: React.FC = () => {
         return;
       }
       if (tab === 'sentinela') {
-        if (settingsOpen) settingsCloseRef.current?.();
+        if (settingsOpen) {
+          setSettingsExiting(true);
+          settingsCloseRef.current?.();
+        }
+        setSentinelaExiting(false);
         setSentinelaOpen(true);
         return;
       }
-      if (settingsOpen) settingsCloseRef.current?.();
-      if (sentinelaOpen) sentinelaCloseRef.current?.();
+      if (settingsOpen) {
+        setSettingsExiting(true);
+        settingsCloseRef.current?.();
+      }
+      if (sentinelaOpen) {
+        setSentinelaExiting(true);
+        sentinelaCloseRef.current?.();
+      }
       navigateTab(tab);
     },
-    [navigateTab, settingsOpen, sentinelaOpen]
+    [navigateTab, openSettingsAt, settingsOpen, sentinelaOpen]
   );
 
   const handleSwipeTab = useCallback(
     (tab: AppTabId, direction: 'next' | 'prev') => {
       if (tab === activeTab) return;
-      // Direct CSS directional slide (no View Transition snapshot stall, zero touch blocking).
-      setPageEntry(direction === 'next' ? 'swipe-next' : 'swipe-prev');
-      setActiveTab(tab);
+      // Direct directional slide wrapped in startTransition (no blank unmount flash).
+      startTransition(() => {
+        setPageEntry(direction === 'next' ? 'swipe-next' : 'swipe-prev');
+        setActiveTab(tab);
+      });
     },
     [activeTab]
   );
@@ -272,37 +505,18 @@ export const App: React.FC = () => {
   const [serverHealthy, setServerHealthy] = useState<boolean | null>(null);
 
   // Instant 0ms Stale-While-Revalidate Local Cache Initialization
-  const [boletim, setBoletim] = useState<AllYearsResponse | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    return loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.data ?? null;
-  });
-  const [boletimEtag, setBoletimEtag] = useState<string | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    return loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.etag ?? null;
-  });
-  const [lastStatus, setLastStatus] = useState<200 | 304 | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    return loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.lastStatus ?? null;
-  });
-  const [cachedAt, setCachedAt] = useState<number | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    return loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.cachedAt ?? null;
-  });
-  const [nextPollHintSecs, setNextPollHintSecs] = useState<number>(() => {
-    const s = loadStoredSession();
-    if (!s) return 300;
-    return loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.nextPollHintSecs ?? 300;
-  });
+  const [boletim, setBoletim] = useState<AllYearsResponse | null>(boot.boletimCache?.data ?? null);
+  const [boletimEtag, setBoletimEtag] = useState<string | null>(boot.boletimCache?.etag ?? null);
+  const [lastStatus, setLastStatus] = useState<200 | 304 | null>(boot.boletimCache?.lastStatus ?? null);
+  const [cachedAt, setCachedAt] = useState<number | null>(boot.boletimCache?.cachedAt ?? null);
+  const [nextPollHintSecs, setNextPollHintSecs] = useState<number>(
+    boot.session ? (boot.boletimCache?.nextPollHintSecs ?? 300) : 300
+  );
   const nextPollHintSecsRef = useRef(nextPollHintSecs);
   nextPollHintSecsRef.current = nextPollHintSecs;
   const [nextPollAt, setNextPollAt] = useState<number | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    const hint = loadCachedResource<AllYearsResponse>('boletim', s.account_id)?.nextPollHintSecs ?? 300;
+    if (!boot.session) return null;
+    const hint = boot.boletimCache?.nextPollHintSecs ?? 300;
     return Date.now() + hint * 1000;
   });
   const remainingPollMsRef = useRef<number>(nextPollHintSecs * 1000);
@@ -402,26 +616,10 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [session]);
-  const [fichas, setFichas] = useState<FichaAvaliacaoEntry[]>(() => {
-    const s = loadStoredSession();
-    if (!s) return [];
-    return loadCachedResource<FichaAvaliacaoEntry[]>('ficha_list', s.account_id)?.data ?? [];
-  });
-  const [atrasos, setAtrasos] = useState<AtrasoRecord[]>(() => {
-    const s = loadStoredSession();
-    if (!s) return [];
-    return loadCachedResource<AtrasoRecord[]>('atrasos', s.account_id)?.data ?? [];
-  });
-  const [saidas, setSaidas] = useState<SaidaRecord[]>(() => {
-    const s = loadStoredSession();
-    if (!s) return [];
-    return loadCachedResource<SaidaRecord[]>('saidas', s.account_id)?.data ?? [];
-  });
-  const [homeInfo, setHomeInfo] = useState<HomeInfo | null>(() => {
-    const s = loadStoredSession();
-    if (!s) return null;
-    return loadCachedResource<HomeInfo>('home', s.account_id)?.data ?? null;
-  });
+  const [fichas, setFichas] = useState<FichaAvaliacaoEntry[]>(boot.fichas);
+  const [atrasos, setAtrasos] = useState<AtrasoRecord[]>(boot.atrasos);
+  const [saidas, setSaidas] = useState<SaidaRecord[]>(boot.saidas);
+  const [homeInfo, setHomeInfo] = useState<HomeInfo | null>(boot.homeInfo);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [tabChildRefreshing, setTabChildRefreshing] = useState(false);
@@ -930,29 +1128,16 @@ export const App: React.FC = () => {
             </span>
           </div>
         )}
-        <FreezeThemeContext frozen={settingsOpen || sentinelaOpen}>
+        <FreezeThemeContext frozen={(settingsOpen && !settingsExiting) || (sentinelaOpen && !sentinelaExiting)}>
         <QuickSurveyBanner token={session.token} />
         <div
-          key={activeTab}
           ref={tabSurfaceRef}
-          style={{
-            contentVisibility: settingsOpen || sentinelaOpen ? 'hidden' : undefined,
-          }}
           className={
-            pageEntry === 'vt'
+            isLowEndDevice || pageEntry === 'vt' || pageEntry === 'swipe-next' || pageEntry === 'swipe-prev'
               ? 'nsac-page-vt'
-              : pageEntry === 'css'
-                ? 'm3-page-transition'
-                : pageEntry === 'axis-x-forward'
-                  ? 'm3-page-axis-x-forward'
-                  : pageEntry === 'axis-x-backward'
-                    ? 'm3-page-axis-x-backward'
-                    : pageEntry === 'swipe-next'
-                      ? 'm3-page-swipe-next'
-                      : pageEntry === 'swipe-prev'
-                        ? 'm3-page-swipe-prev'
-                        : undefined
+              : undefined
           }
+          style={{ minHeight: 'calc(100dvh - 140px)' }}
         >
           <Suspense fallback={<MorphingLoadingState label="Carregando tela..." />}>
             {activeTab === 'boletim' && (
@@ -1032,7 +1217,14 @@ export const App: React.FC = () => {
             title="Alertas & Sentinela"
             showTitle={false}
             zIndex={60}
-            onClose={() => setSentinelaOpen(false)}
+            beforeClose={() => {
+              setSentinelaExiting(true);
+              return true;
+            }}
+            onClose={() => {
+              setSentinelaOpen(false);
+              setSentinelaExiting(false);
+            }}
             closeRef={sentinelaCloseRef}
           >
             <Suspense fallback={<MorphingLoadingState label="Carregando alertas..." />}>
@@ -1059,61 +1251,93 @@ export const App: React.FC = () => {
             title="Configurações"
             showTitle={false}
             zIndex={70}
-            onClose={() => setSettingsOpen(false)}
+            beforeClose={() => {
+              setSettingsExiting(true);
+              return true;
+            }}
+            onClose={() => {
+              setSettingsOpen(false);
+              setSettingsExiting(false);
+            }}
             closeRef={settingsCloseRef}
           >
             <Suspense fallback={<MorphingLoadingState label="Carregando configurações..." />}>
-              <AdaptiveStudioScreen detectedClassCode={effectiveClassCode} />
-              <NotificationSettingsSection
-                token={session.token}
-                accountProfile={accountProfile}
-                onProfileUpdated={setAccountProfile}
-              />
-              <FeedbackSettingsSection
-                token={session.token}
-                accountProfile={accountProfile}
+              <AdaptiveStudioScreen
                 detectedClassCode={effectiveClassCode}
+                token={session.token}
+                accountId={session.account_id}
+                onMonetStudioOpenChange={(open) => {
+                  setMonetStudioOpen(open);
+                  if (!open) setMonetStudioExiting(false);
+                }}
+                onMonetStudioExitingChange={setMonetStudioExiting}
               />
             </Suspense>
+            <FreezeThemeContext frozen={monetStudioOpen && !monetStudioExiting}>
+              <div style={{ contentVisibility: monetStudioOpen && !monetStudioExiting ? 'hidden' : undefined }}>
+                {settingsBelowFoldReady ? (
+                  <Suspense fallback={<div style={{ minHeight: 420 }} />}>
+                    <NotificationSettingsSection
+                      token={session.token}
+                      accountProfile={accountProfile}
+                      onProfileUpdated={setAccountProfile}
+                    />
+                    <FeedbackSettingsSection
+                      token={session.token}
+                      accountProfile={accountProfile}
+                      detectedClassCode={effectiveClassCode}
+                    />
+                  </Suspense>
+                ) : (
+                  <div style={{ minHeight: 840 }} aria-hidden="true" />
+                )}
+              </div>
+            </FreezeThemeContext>
           </PushedPage>
         )}
         {gradeNotifDetail && (
-          <GradeNotificationModal
-            detail={gradeNotifDetail}
-            boletim={boletim}
-            refreshing={isRefreshing}
-            onOpenBoletim={() => selectTab('boletim')}
-            onClose={handleCloseGradeNotification}
-          />
+          <Suspense fallback={null}>
+            <GradeNotificationModal
+              detail={gradeNotifDetail}
+              boletim={boletim}
+              refreshing={isRefreshing}
+              onOpenBoletim={() => selectTab('boletim')}
+              onClose={handleCloseGradeNotification}
+            />
+          </Suspense>
         )}
         <ShareAppPromptModal
           open={sharePromptOpen}
           onClose={() => setSharePromptOpen(false)}
         />
-        <FeedbackQuickHubModal
-          open={feedbackHub.open}
-          directKind={feedbackHub.kind}
-          initialArea={
-            (settingsOpen
-              ? 'configuracoes'
-              : sentinelaOpen
-                ? 'sentinela'
-                : activeTab === 'boletim'
-                  ? 'boletim'
-                  : activeTab === 'ranking'
-                    ? 'ranking'
-                    : activeTab === 'frequencia'
-                      ? 'frequencia'
-                      : activeTab === 'profile'
-                        ? 'social'
-                        : 'geral') as FeedbackArea
-          }
-          token={session.token}
-          accountProfile={accountProfile}
-          detectedClassCode={effectiveClassCode}
-          onClose={() => setFeedbackHub({ open: false, kind: null })}
-          onOpenSettingsHistory={() => openSettingsAt('feedback')}
-        />
+        {feedbackHub.open && (
+          <Suspense fallback={null}>
+            <FeedbackQuickHubModal
+              open={feedbackHub.open}
+              directKind={feedbackHub.kind}
+              initialArea={
+                (settingsOpen
+                  ? 'configuracoes'
+                  : sentinelaOpen
+                    ? 'sentinela'
+                    : activeTab === 'boletim'
+                      ? 'boletim'
+                      : activeTab === 'ranking'
+                        ? 'ranking'
+                        : activeTab === 'frequencia'
+                          ? 'frequencia'
+                          : activeTab === 'profile'
+                            ? 'social'
+                            : 'geral') as FeedbackArea
+              }
+              token={session.token}
+              accountProfile={accountProfile}
+              detectedClassCode={effectiveClassCode}
+              onClose={() => setFeedbackHub({ open: false, kind: null })}
+              onOpenSettingsHistory={() => openSettingsAt('feedback')}
+            />
+          </Suspense>
+        )}
         <GoogleNamePromptModal
           open={Boolean(
             googleNamePrompt &&
@@ -1163,6 +1387,7 @@ export const App: React.FC = () => {
           }}
         />
       </ExpressiveNavigationShell>
+      <ThemeTrialBar token={session.token} />
     </ProfileViewerProvider>
   );
 };

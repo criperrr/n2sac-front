@@ -1,8 +1,11 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DesignSystemTransitionOverlay } from '../components/DesignSystemTransitionOverlay';
+import { recordProfileThemeCopy } from '../api/nsacClient';
+import type { ProfileThemePayload } from '../api/types';
 import {
   ADAPTIVE_LUX_STEPS,
   APERTURE_PALETTE_PRESETS,
+  CUSTOM_MONET_PRESET_ID,
   detectCoursePresetFromClassCode,
   EDITORIAL_PRESET_ID,
   EDITORIAL_SEED_HEX,
@@ -14,9 +17,22 @@ import {
   type DesignSystemMode,
   type IconShapeVariant,
   type M3ColorTokens,
+  type MonetSchemeStyle,
   type PaletteStyle,
   type ThemeMode,
 } from './materialYou';
+import {
+  computePresetPreviewsBatchOffThread,
+  generateM3TokensOffThread,
+} from './monetWorkerClient';
+import { addOrBumpSavedMonetPreset } from './savedPresets';
+import {
+  runCircularThemeTransition,
+  withInstantThemeSwap,
+  type CircularOrigin,
+} from './viewTransition';
+
+export { withInstantThemeSwap };
 
 const STORAGE_KEY = 'nsac_design_system_theme_v4';
 const CUSTOMIZED_THEME_KEY = 'nsac_user_customized_theme_v1';
@@ -39,13 +55,43 @@ export function buildM3TokenCacheKey(
   return `${seedHex}|${isDark ? 1 : 0}|${isAmoled ? 1 : 0}|${contrastLevel}|${style}|${chromaScale}|${hueShift}|${toneShift}|${harmonizeGrades ? 1 : 0}`;
 }
 
+const TOKEN_CSS_NAMES: Partial<Record<keyof M3ColorTokens, string>> = {};
+let lastAppliedTokens: M3ColorTokens | null = null;
+
+function getTokenCssName(key: keyof M3ColorTokens): string {
+  let cssName = TOKEN_CSS_NAMES[key];
+  if (!cssName) {
+    cssName = `--m3-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+    TOKEN_CSS_NAMES[key] = cssName;
+  }
+  return cssName;
+}
+
+/** Builds an inline CSS custom-properties object (`--m3-*`) scoped to a DOM subtree without touching `:root`. */
+export function buildScopedM3CssVars(tokens: M3ColorTokens): React.CSSProperties {
+  const vars: Record<string, string> = {};
+  const keys = Object.keys(tokens) as Array<keyof M3ColorTokens>;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    vars[getTokenCssName(key)] = tokens[key];
+  }
+  return vars as React.CSSProperties;
+}
+
 export function applyM3TokensToRoot(tokens: M3ColorTokens): void {
   if (typeof document === 'undefined') return;
+  if (lastAppliedTokens === tokens) return;
   const root = document.documentElement;
-  Object.entries(tokens).forEach(([key, val]) => {
-    const kebab = key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-    root.style.setProperty(`--m3-${kebab}`, val);
-  });
+  const prev = lastAppliedTokens;
+  const keys = Object.keys(tokens) as Array<keyof M3ColorTokens>;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    const val = tokens[key];
+    if (!prev || prev[key] !== val) {
+      root.style.setProperty(getTokenCssName(key), val);
+    }
+  }
+  lastAppliedTokens = tokens;
 }
 
 export function primePrecomputedM3Tokens(key: string, tokens: M3ColorTokens): void {
@@ -53,7 +99,7 @@ export function primePrecomputedM3Tokens(key: string, tokens: M3ColorTokens): vo
 }
 
 function resolveLauncherThemeKey(
-  settings: AdaptiveThemeSettings,
+  settings: Pick<AdaptiveThemeSettings, 'presetId' | 'useSystemDynamicColor'>,
   effectiveSeedHex: string,
   hasUserCustomized: boolean
 ): string {
@@ -154,12 +200,48 @@ export const DEFAULT_THEME_SETTINGS: AdaptiveThemeSettings = {
   amoledInAdaptiveDark: false,
 };
 
+export interface ActiveThemeTrial {
+  ownerAccountId: number;
+  ownerName: string;
+  ownerAvatarUrl?: string | null;
+  ownerClassCode?: string | null;
+  ownerRank?: number | null;
+  ownerAverage?: number | null;
+  onCompare?: (() => void) | undefined;
+  theme: ProfileThemePayload;
+  previousSettings: AdaptiveThemeSettings;
+  previousTokens?: M3ColorTokens;
+  previousPolarity?: { isDark: boolean; isAmoled: boolean };
+  /** True while the ProfileViewer modal is still morphing into the docked orb. */
+  awaitingOrbArrival?: boolean;
+}
+
+export interface StartThemeTrialMeta {
+  avatarUrl?: string | null;
+  classCode?: string | null;
+  rank?: number | null;
+  average?: number | null;
+  onCompare?: (() => void) | undefined;
+  /** Precomputed tokens (e.g. from ScopedProfileTheme) to skip worker/main-thread recompute. */
+  tokens?: M3ColorTokens | null;
+  /** Skip ViewTransition bitmap freeze so a live DOM morph can run in parallel. */
+  skipCircularTransition?: boolean;
+  /** Keep the floating orb hidden until `markThemeTrialOrbArrived()` fires at morph end. */
+  awaitOrbArrival?: boolean;
+}
+
+export interface CancelThemeTrialOptions {
+  /** Skip ViewTransition bitmap freeze so a live reverse morph can run in parallel. */
+  skipCircularTransition?: boolean;
+}
+
 export interface ThemeContextValue {
   settings: AdaptiveThemeSettings;
   isMaterialYou: boolean;
   isTransitioningDesignSystem: boolean;
   tokens: M3ColorTokens;
   effectiveSeedHex: string;
+  effectiveStyle: PaletteStyle;
   systemDynamicColor: AndroidDynamicColorPayload | null;
   effectiveIsDark: boolean;
   effectiveIsAmoled: boolean;
@@ -167,13 +249,123 @@ export interface ThemeContextValue {
   currentLux: number;
   hasHardwareLightSensor: boolean;
   isWithinNightWindow: boolean;
+  activeTrial: ActiveThemeTrial | null;
   updateSettings: (patch: Partial<AdaptiveThemeSettings>) => void;
   switchDesignSystemWithAnimation: (target: DesignSystemMode, detectedClassCode?: string | null) => void;
   applyCourseClassCode: (classCode?: string | null) => void;
   refreshSystemDynamicColor: () => void;
+  startThemeTrial: (
+    ownerAccountId: number,
+    ownerName: string,
+    theme: ProfileThemePayload,
+    origin?: CircularOrigin,
+    meta?: StartThemeTrialMeta
+  ) => Promise<void>;
+  markThemeTrialOrbArrived: () => void;
+  dismissThemeTrial: () => void;
+  cancelThemeTrial: (origin?: CircularOrigin, options?: CancelThemeTrialOptions) => Promise<void>;
+  commitThemeTrial: (token?: string | null, origin?: CircularOrigin) => Promise<void>;
 }
 
-const ThemeContext = createContext<ThemeContextValue | null>(null);
+export const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+const VALID_PALETTE_STYLES = new Set<PaletteStyle>([
+  'editorial',
+  'tonalSpot',
+  'expressive',
+  'vibrant',
+  'fidelity',
+  'fruitSalad',
+  'rainbow',
+  'content',
+  'neutral',
+  'monochrome',
+]);
+
+function clampNumber(val: number, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function sanitizeThemeForTrial(theme: ProfileThemePayload): ProfileThemePayload {
+  const seed_hex = normalizeHexColor(theme.seed_hex) ?? EDITORIAL_SEED_HEX;
+  const palette_style: PaletteStyle = VALID_PALETTE_STYLES.has(theme.palette_style)
+    ? theme.palette_style
+    : 'fidelity';
+  return {
+    v: theme.v ?? 1,
+    name: theme.name ? theme.name.trim().slice(0, 32) : null,
+    seed_hex,
+    palette_style,
+    contrast_level: clampNumber(theme.contrast_level, -1, 1, 0),
+    chroma_scale: clampNumber(theme.chroma_scale, 0.2, 2.0, 1),
+    hue_shift: clampNumber(theme.hue_shift, -180, 180, 0),
+    tone_shift: clampNumber(theme.tone_shift, -20, 20, 0),
+    harmonize_grades: typeof theme.harmonize_grades === 'boolean' ? theme.harmonize_grades : true,
+  };
+}
+
+function resolveEffectiveSeed(
+  s: AdaptiveThemeSettings,
+  systemDynamicColor: AndroidDynamicColorPayload | null
+): string {
+  if (s.useSystemDynamicColor && systemDynamicColor?.seedHex) {
+    return systemDynamicColor.seedHex;
+  }
+  return s.seedHex;
+}
+
+function resolveEffectiveStyle(
+  s: AdaptiveThemeSettings,
+  systemDynamicColor: AndroidDynamicColorPayload | null
+): PaletteStyle {
+  if (s.designSystem !== 'material-you') {
+    return 'editorial';
+  }
+  if (s.useSystemDynamicColor && systemDynamicColor?.seedHex) {
+    return s.paletteStyle === 'editorial' ? 'tonalSpot' : s.paletteStyle;
+  }
+  if (s.presetId === EDITORIAL_PRESET_ID) {
+    return 'editorial';
+  }
+  return s.paletteStyle === 'editorial' ? 'expressive' : s.paletteStyle;
+}
+
+function resolveEffectivePolarity(
+  s: AdaptiveThemeSettings,
+  systemDynamicColor: AndroidDynamicColorPayload | null,
+  osPrefersDark: boolean,
+  hardwareLux: number | null
+): { isDark: boolean; isAmoled: boolean } {
+  const thresholdLux =
+    s.customThresholdLux !== null
+      ? s.customThresholdLux
+      : ADAPTIVE_LUX_STEPS[s.thresholdIndex]?.lux ?? 100;
+  const lux = s.useRealAmbientSensor && hardwareLux !== null ? hardwareLux : s.simulatedSensorLux;
+  const now = new Date();
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const inNight = checkInNightWindow(nowMinutes, s.nightStartMinutes, s.nightEndMinutes);
+
+  let isDark: boolean;
+  if (s.mode === 'dark' || s.mode === 'amoled') isDark = true;
+  else if (s.mode === 'light') isDark = false;
+  else if (s.mode === 'system') {
+    isDark =
+      typeof systemDynamicColor?.isSystemDark === 'boolean'
+        ? systemDynamicColor.isSystemDark
+        : osPrefersDark;
+  } else if (s.stayDarkAtNight && inNight) {
+    isDark = true;
+  } else {
+    isDark = lux <= thresholdLux;
+  }
+
+  const isAmoled =
+    s.mode === 'amoled' ||
+    ((s.mode === 'adaptive' || s.mode === 'system') && isDark && s.amoledInAdaptiveDark);
+
+  return { isDark, isAmoled };
+}
 
 function checkInNightWindow(nowMinutes: number, startMinutes: number, endMinutes: number): boolean {
   if (startMinutes === endMinutes) return false;
@@ -198,7 +390,15 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const [transitionTarget, setTransitionTarget] = useState<DesignSystemMode | null>(null);
   const [transitionPhase, setTransitionPhase] = useState<'entering' | 'exiting' | null>(null);
+  const [transitionOverlayPreview, setTransitionOverlayPreview] = useState<{
+    tokens: M3ColorTokens;
+    seedHex: string;
+  } | null>(null);
   const transitionTimersRef = useRef<number[]>([]);
+  const [activeTrial, setActiveTrial] = useState<ActiveThemeTrial | null>(null);
+  const activeTrialRef = useRef<ActiveThemeTrial | null>(null);
+  const settingsRef = useRef<AdaptiveThemeSettings>(settings);
+  settingsRef.current = settings;
 
   const [systemDynamicColor, setSystemDynamicColor] =
     useState<AndroidDynamicColorPayload | null>(() => {
@@ -335,12 +535,15 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [settings.useRealAmbientSensor]);
 
   useEffect(() => {
+    // Live Theme Trial Mode is strictly in-memory: never persist trial settings to localStorage
+    // so reloading or closing the app always returns cleanly to the user's own saved theme.
+    if (activeTrial !== null) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // ignore
     }
-  }, [settings]);
+  }, [settings, activeTrial]);
 
   const effectiveThresholdLux = useMemo(() => {
     if (settings.customThresholdLux !== null) {
@@ -459,20 +662,41 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     settings.monetHarmonizeGrades,
   ]);
 
-  // Inject CSS custom properties & design-system dataset on :root
-  useEffect(() => {
+  const tokensRef = useRef<M3ColorTokens>(tokens);
+  tokensRef.current = tokens;
+
+  // Inject CSS custom properties & design-system dataset on :root synchronously before paint
+  // (deduplicated) so View Transitions (`flushSync`) always snapshot the new `--m3-*` tokens.
+  useLayoutEffect(() => {
+    applyM3TokensToRoot(tokens);
     const root = document.documentElement;
-    Object.entries(tokens).forEach(([key, val]) => {
-      const kebab = key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-      root.style.setProperty(`--m3-${kebab}`, val);
-    });
-    root.dataset.theme = effectiveIsDark ? (effectiveIsAmoled ? 'amoled' : 'dark') : 'light';
-    root.dataset.style = effectiveStyle;
-    root.dataset.designSystem = settings.designSystem;
+    const nextTheme = effectiveIsDark ? (effectiveIsAmoled ? 'amoled' : 'dark') : 'light';
+    if (root.dataset.theme !== nextTheme) {
+      root.dataset.theme = nextTheme;
+    }
+    if (root.dataset.style !== effectiveStyle) {
+      root.dataset.style = effectiveStyle;
+    }
+    if (root.dataset.designSystem !== settings.designSystem) {
+      root.dataset.designSystem = settings.designSystem;
+    }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
+    if (metaTheme && metaTheme.getAttribute('content') !== tokens.background) {
       metaTheme.setAttribute('content', tokens.background);
     }
+  }, [
+    tokens,
+    effectiveIsDark,
+    effectiveIsAmoled,
+    effectiveStyle,
+    settings.designSystem,
+  ]);
+
+  const lastLightBarsRef = useRef<boolean | null>(null);
+  const lastLauncherKeyRef = useRef<string | null>(null);
+
+  // Sync Android native system bars & dynamic launcher icon only when relevant values actually change
+  useEffect(() => {
     try {
       const androidTheme = (window as unknown as {
         NsacAndroidTheme?: {
@@ -480,28 +704,47 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           setAppThemeIcon?: (themeKey: string) => void;
         };
       }).NsacAndroidTheme;
-      androidTheme?.setLightSystemBars?.(!effectiveIsDark);
+      if (!androidTheme) return;
+
+      const lightBars = !effectiveIsDark;
+      if (lastLightBarsRef.current !== lightBars) {
+        lastLightBarsRef.current = lightBars;
+        androidTheme.setLightSystemBars?.(lightBars);
+      }
+
+      if (activeTrial !== null) return;
+
       const hasUserCustomized = localStorage.getItem(CUSTOMIZED_THEME_KEY) === '1';
-      const launcherKey = resolveLauncherThemeKey(settings, effectiveSeedHex, hasUserCustomized);
-      androidTheme?.setAppThemeIcon?.(launcherKey);
+      const launcherKey = resolveLauncherThemeKey(
+        {
+          presetId: settings.presetId,
+          useSystemDynamicColor: settings.useSystemDynamicColor,
+        },
+        effectiveSeedHex,
+        hasUserCustomized
+      );
+      if (lastLauncherKeyRef.current !== launcherKey) {
+        lastLauncherKeyRef.current = launcherKey;
+        androidTheme.setAppThemeIcon?.(launcherKey);
+      }
     } catch {
       // ignore non-Android environments
     }
   }, [
-    tokens,
+    activeTrial,
     effectiveIsDark,
-    effectiveIsAmoled,
-    effectiveStyle,
     effectiveSeedHex,
-    settings,
+    settings.presetId,
+    settings.useSystemDynamicColor,
   ]);
 
   const updateSettings = useCallback((patch: Partial<AdaptiveThemeSettings>) => {
     if (
-      patch.designSystem !== undefined ||
-      patch.presetId !== undefined ||
-      patch.seedHex !== undefined ||
-      patch.useSystemDynamicColor !== undefined
+      activeTrialRef.current === null &&
+      (patch.designSystem !== undefined ||
+        patch.presetId !== undefined ||
+        patch.seedHex !== undefined ||
+        patch.useSystemDynamicColor !== undefined)
     ) {
       try {
         localStorage.setItem(CUSTOMIZED_THEME_KEY, '1');
@@ -512,6 +755,13 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  useEffect(() => {
+    return () => {
+      transitionTimersRef.current.forEach((id) => window.clearTimeout(id));
+      transitionTimersRef.current = [];
+    };
+  }, []);
+
   /**
    * Choreographed full-screen transition when switching between:
    * - `default -> material-you` (AOSP Material You morphing animation)
@@ -519,40 +769,32 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
    */
   const switchDesignSystemWithAnimation = useCallback(
     (target: DesignSystemMode, detectedClassCode?: string | null) => {
-      if (target === settings.designSystem && !transitionTarget) return;
+      const curSettings = settingsRef.current;
+      if (target === curSettings.designSystem && !transitionTarget) return;
 
       transitionTimersRef.current.forEach((id) => window.clearTimeout(id));
       transitionTimersRef.current = [];
 
-      setTransitionTarget(target);
-      setTransitionPhase('entering');
+      const nextSettings: AdaptiveThemeSettings =
+        target === 'material-you'
+          ? (() => {
+              const fallbackPreset =
+                curSettings.presetId === EDITORIAL_PRESET_ID
+                  ? detectCoursePresetFromClassCode(detectedClassCode) ??
+                    APERTURE_PALETTE_PRESETS.find((p) => p.id === 'aperture-purple')!
+                  : APERTURE_PALETTE_PRESETS.find((p) => p.id === curSettings.presetId) ??
+                    APERTURE_PALETTE_PRESETS[1]!;
 
-      // Apply the new design system at the peak of the loading animation (640ms)
-      const applyTimer = window.setTimeout(() => {
-        try {
-          localStorage.setItem(CUSTOMIZED_THEME_KEY, '1');
-        } catch {
-          // ignore storage errors
-        }
-        setSettings((prev) => {
-          if (target === 'material-you') {
-            const fallbackPreset =
-              prev.presetId === EDITORIAL_PRESET_ID
-                ? detectCoursePresetFromClassCode(detectedClassCode) ??
-                  APERTURE_PALETTE_PRESETS.find((p) => p.id === 'aperture-purple')!
-                : APERTURE_PALETTE_PRESETS.find((p) => p.id === prev.presetId) ??
-                  APERTURE_PALETTE_PRESETS[1]!;
-
-            return {
-              ...prev,
-              designSystem: 'material-you',
-              presetId: fallbackPreset.id,
-              seedHex: fallbackPreset.seedHex,
-              paletteStyle: 'expressive',
-            };
-          } else {
-            return {
-              ...prev,
+              return {
+                ...curSettings,
+                designSystem: 'material-you',
+                presetId: fallbackPreset.id,
+                seedHex: fallbackPreset.seedHex,
+                paletteStyle: 'expressive',
+              };
+            })()
+          : {
+              ...curSettings,
               designSystem: 'default',
               presetId: EDITORIAL_PRESET_ID,
               seedHex: EDITORIAL_SEED_HEX,
@@ -560,9 +802,59 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               autoCourseSeed: false,
               paletteStyle: 'editorial',
             };
-          }
+
+      const { isDark, isAmoled } = resolveEffectivePolarity(
+        nextSettings,
+        systemDynamicColor,
+        osPrefersDark,
+        hardwareLux
+      );
+      const targetSeed = resolveEffectiveSeed(nextSettings, systemDynamicColor);
+      const targetStyle = resolveEffectiveStyle(nextSettings, systemDynamicColor);
+      const targetTokens = generateM3ColorTokens(
+        targetSeed,
+        isDark,
+        isAmoled,
+        nextSettings.contrastLevel,
+        targetStyle,
+        {
+          chromaScale: nextSettings.monetChromaScale,
+          hueShift: nextSettings.monetHueShift,
+          toneShift: nextSettings.monetToneShift,
+          harmonizeGrades: nextSettings.monetHarmonizeGrades,
+        }
+      );
+      const targetKey = buildM3TokenCacheKey(
+        targetSeed,
+        isDark,
+        isAmoled,
+        nextSettings.contrastLevel,
+        targetStyle,
+        nextSettings.monetChromaScale,
+        nextSettings.monetHueShift,
+        nextSettings.monetToneShift,
+        nextSettings.monetHarmonizeGrades
+      );
+      primePrecomputedM3Tokens(targetKey, targetTokens);
+
+      setTransitionOverlayPreview({ tokens: targetTokens, seedHex: targetSeed });
+      setTransitionTarget(target);
+      setTransitionPhase('entering');
+
+      // Apply the new design system while 100% covered by the opaque overlay (750ms,
+      // after step 2's crossfade completes) using `withInstantThemeSwap` so the underlying
+      // app switches in 1 clean frame with zero background flash or transition storm.
+      const applyTimer = window.setTimeout(() => {
+        try {
+          localStorage.setItem(CUSTOMIZED_THEME_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
+        withInstantThemeSwap(() => {
+          applyM3TokensToRoot(targetTokens);
+          setSettings(nextSettings);
         });
-      }, 640);
+      }, 750);
 
       const exitTimer = window.setTimeout(() => {
         setTransitionPhase('exiting');
@@ -571,11 +863,12 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const doneTimer = window.setTimeout(() => {
         setTransitionTarget(null);
         setTransitionPhase(null);
+        setTransitionOverlayPreview(null);
       }, 1450);
 
       transitionTimersRef.current = [applyTimer, exitTimer, doneTimer];
     },
-    [settings.designSystem, transitionTarget]
+    [transitionTarget, systemDynamicColor, osPrefersDark, hardwareLux]
   );
 
   const applyCourseClassCode = useCallback((classCode?: string | null) => {
@@ -593,6 +886,299 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, []);
 
+  const startThemeTrial = useCallback(
+    async (
+      ownerAccountId: number,
+      ownerName: string,
+      rawTheme: ProfileThemePayload,
+      origin?: CircularOrigin,
+      meta?: StartThemeTrialMeta
+    ): Promise<void> => {
+      const theme = sanitizeThemeForTrial(rawTheme);
+      const isEditorial = theme.palette_style === 'editorial';
+      const curSettings = settingsRef.current;
+      const basePrevious = activeTrialRef.current?.previousSettings ?? curSettings;
+
+      const { isDark, isAmoled } = resolveEffectivePolarity(
+        curSettings,
+        systemDynamicColor,
+        osPrefersDark,
+        hardwareLux
+      );
+      const basePreviousTokens = activeTrialRef.current?.previousTokens ?? tokensRef.current;
+      const basePreviousPolarity = activeTrialRef.current?.previousPolarity ?? { isDark, isAmoled };
+
+      let nextTokens: M3ColorTokens;
+      if (meta?.tokens) {
+        nextTokens = meta.tokens;
+      } else if (isEditorial) {
+        nextTokens = generateM3ColorTokens(
+          theme.seed_hex,
+          isDark,
+          isAmoled,
+          theme.contrast_level,
+          'editorial',
+          {
+            chromaScale: theme.chroma_scale,
+            hueShift: theme.hue_shift,
+            toneShift: theme.tone_shift,
+            harmonizeGrades: theme.harmonize_grades,
+          }
+        );
+      } else {
+        const res = await generateM3TokensOffThread({
+          seedHex: theme.seed_hex,
+          isDark,
+          isAmoled,
+          contrastLevel: theme.contrast_level,
+          style: theme.palette_style as MonetSchemeStyle,
+          advanced: {
+            chromaScale: theme.chroma_scale,
+            hueShift: theme.hue_shift,
+            toneShift: theme.tone_shift,
+            harmonizeGrades: theme.harmonize_grades,
+          },
+        });
+        nextTokens = res.tokens;
+      }
+
+      const key = buildM3TokenCacheKey(
+        theme.seed_hex,
+        isDark,
+        isAmoled,
+        theme.contrast_level,
+        theme.palette_style,
+        theme.chroma_scale,
+        theme.hue_shift,
+        theme.tone_shift,
+        theme.harmonize_grades
+      );
+      primePrecomputedM3Tokens(key, nextTokens);
+
+      const nextTrial: ActiveThemeTrial = {
+        ownerAccountId,
+        ownerName: ownerName.trim() || 'Colega',
+        ownerAvatarUrl: meta?.avatarUrl ?? null,
+        ownerClassCode: meta?.classCode ?? null,
+        ownerRank: meta?.rank ?? null,
+        ownerAverage: meta?.average ?? null,
+        onCompare: meta?.onCompare,
+        theme,
+        previousSettings: basePrevious,
+        previousTokens: basePreviousTokens,
+        previousPolarity: basePreviousPolarity,
+        awaitingOrbArrival: Boolean(meta?.awaitOrbArrival),
+      };
+      const trialSettings: AdaptiveThemeSettings = {
+        ...curSettings,
+        designSystem: isEditorial ? 'default' : 'material-you',
+        presetId: isEditorial ? EDITORIAL_PRESET_ID : CUSTOM_MONET_PRESET_ID,
+        seedHex: theme.seed_hex,
+        useSystemDynamicColor: false,
+        autoCourseSeed: false,
+        paletteStyle: theme.palette_style,
+        contrastLevel: theme.contrast_level,
+        monetChromaScale: theme.chroma_scale,
+        monetHueShift: theme.hue_shift,
+        monetToneShift: theme.tone_shift,
+        monetHarmonizeGrades: theme.harmonize_grades,
+      };
+
+      activeTrialRef.current = nextTrial;
+      const commitState = () => {
+        withInstantThemeSwap(() => {
+          applyM3TokensToRoot(nextTokens);
+          setActiveTrial(nextTrial);
+          setSettings(trialSettings);
+        });
+      };
+
+      if (meta?.skipCircularTransition) {
+        commitState();
+      } else {
+        runCircularThemeTransition(origin, commitState);
+      }
+    },
+    [hardwareLux, osPrefersDark, systemDynamicColor]
+  );
+
+  const markThemeTrialOrbArrived = useCallback(() => {
+    const cur = activeTrialRef.current;
+    if (!cur || !cur.awaitingOrbArrival) return;
+    const updated: ActiveThemeTrial = { ...cur, awaitingOrbArrival: false };
+    activeTrialRef.current = updated;
+    setActiveTrial(updated);
+  }, []);
+
+  const dismissThemeTrial = useCallback(() => {
+    if (activeTrialRef.current === null) return;
+    activeTrialRef.current = null;
+    setActiveTrial(null);
+  }, []);
+
+  const cancelThemeTrial = useCallback(
+    async (origin?: CircularOrigin, options?: CancelThemeTrialOptions): Promise<void> => {
+      const trial = activeTrialRef.current;
+      if (!trial) return;
+      const prev = trial.previousSettings;
+
+      const { isDark, isAmoled } = resolveEffectivePolarity(
+        prev,
+        systemDynamicColor,
+        osPrefersDark,
+        hardwareLux
+      );
+      const prevSeed = resolveEffectiveSeed(prev, systemDynamicColor);
+      const prevStyle = resolveEffectiveStyle(prev, systemDynamicColor);
+
+      let prevTokens: M3ColorTokens;
+      if (
+        trial.previousTokens &&
+        trial.previousPolarity &&
+        trial.previousPolarity.isDark === isDark &&
+        trial.previousPolarity.isAmoled === isAmoled
+      ) {
+        prevTokens = trial.previousTokens;
+      } else if (prevStyle === 'editorial') {
+        prevTokens = generateM3ColorTokens(
+          prevSeed,
+          isDark,
+          isAmoled,
+          prev.contrastLevel,
+          'editorial',
+          {
+            chromaScale: prev.monetChromaScale,
+            hueShift: prev.monetHueShift,
+            toneShift: prev.monetToneShift,
+            harmonizeGrades: prev.monetHarmonizeGrades,
+          }
+        );
+      } else {
+        const res = await generateM3TokensOffThread({
+          seedHex: prevSeed,
+          isDark,
+          isAmoled,
+          contrastLevel: prev.contrastLevel,
+          style: prevStyle,
+          advanced: {
+            chromaScale: prev.monetChromaScale,
+            hueShift: prev.monetHueShift,
+            toneShift: prev.monetToneShift,
+            harmonizeGrades: prev.monetHarmonizeGrades,
+          },
+        });
+        prevTokens = res.tokens;
+      }
+
+      const prevKey = buildM3TokenCacheKey(
+        prevSeed,
+        isDark,
+        isAmoled,
+        prev.contrastLevel,
+        prevStyle,
+        prev.monetChromaScale,
+        prev.monetHueShift,
+        prev.monetToneShift,
+        prev.monetHarmonizeGrades
+      );
+      primePrecomputedM3Tokens(prevKey, prevTokens);
+
+      const restoreState = () => {
+        withInstantThemeSwap(() => {
+          applyM3TokensToRoot(prevTokens);
+          activeTrialRef.current = null;
+          setActiveTrial(null);
+          setSettings(prev);
+        });
+      };
+
+      if (options?.skipCircularTransition) {
+        restoreState();
+      } else {
+        runCircularThemeTransition(origin, restoreState);
+      }
+    },
+    [hardwareLux, osPrefersDark, systemDynamicColor]
+  );
+
+  const commitThemeTrial = useCallback(async (token?: string | null, origin?: CircularOrigin): Promise<void> => {
+    const trial = activeTrialRef.current;
+    if (!trial) return;
+
+    const theme = sanitizeThemeForTrial(trial.theme);
+    const isEditorial = theme.palette_style === 'editorial';
+    const monetStyle: MonetSchemeStyle =
+      theme.palette_style === 'editorial' ? 'fidelity' : theme.palette_style;
+    const firstName = trial.ownerName.trim().split(/\s+/)[0] || 'colega';
+    const presetName = (theme.name?.trim() || `Tema de ${firstName}`).slice(0, 32);
+
+    const batchInput = [
+      {
+        id: 'trial',
+        seedHex: theme.seed_hex,
+        paletteStyle: monetStyle,
+        contrastLevel: theme.contrast_level,
+        monetChromaScale: theme.chroma_scale,
+        monetHueShift: theme.hue_shift,
+        monetToneShift: theme.tone_shift,
+        monetHarmonizeGrades: theme.harmonize_grades,
+      },
+    ];
+
+    const [lightMap, darkMap] = await Promise.all([
+      computePresetPreviewsBatchOffThread(batchInput, false),
+      computePresetPreviewsBatchOffThread(batchInput, true),
+    ]);
+
+    const saved = addOrBumpSavedMonetPreset({
+      name: presetName,
+      seedHex: theme.seed_hex,
+      paletteStyle: monetStyle,
+      contrastLevel: theme.contrast_level,
+      monetChromaScale: theme.chroma_scale,
+      monetHueShift: theme.hue_shift,
+      monetToneShift: theme.tone_shift,
+      monetHarmonizeGrades: theme.harmonize_grades,
+      previewLight: lightMap.trial,
+      previewDark: darkMap.trial,
+    });
+
+    try {
+      localStorage.setItem(CUSTOMIZED_THEME_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+
+    const finalizeCommit = () => {
+      activeTrialRef.current = null;
+      setActiveTrial(null);
+      setSettings((prev) => ({
+        ...prev,
+        designSystem: isEditorial ? 'default' : 'material-you',
+        presetId: isEditorial ? EDITORIAL_PRESET_ID : saved.id,
+        seedHex: theme.seed_hex,
+        useSystemDynamicColor: false,
+        autoCourseSeed: false,
+        paletteStyle: theme.palette_style,
+        contrastLevel: theme.contrast_level,
+        monetChromaScale: theme.chroma_scale,
+        monetHueShift: theme.hue_shift,
+        monetToneShift: theme.tone_shift,
+        monetHarmonizeGrades: theme.harmonize_grades,
+      }));
+    };
+
+    if (origin) {
+      runCircularThemeTransition(origin, finalizeCommit);
+    } else {
+      withInstantThemeSwap(finalizeCommit);
+    }
+
+    if (token) {
+      void recordProfileThemeCopy(token, trial.ownerAccountId).catch(() => {});
+    }
+  }, []);
+
   const contextValue = useMemo<ThemeContextValue>(
     () => ({
       settings,
@@ -600,6 +1186,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isTransitioningDesignSystem: transitionTarget !== null,
       tokens,
       effectiveSeedHex,
+      effectiveStyle,
       systemDynamicColor,
       effectiveIsDark,
       effectiveIsAmoled,
@@ -607,10 +1194,16 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currentLux,
       hasHardwareLightSensor,
       isWithinNightWindow,
+      activeTrial,
       updateSettings,
       switchDesignSystemWithAnimation,
       applyCourseClassCode,
       refreshSystemDynamicColor,
+      startThemeTrial,
+      markThemeTrialOrbArrived,
+      dismissThemeTrial,
+      cancelThemeTrial,
+      commitThemeTrial,
     }),
     [
       settings,
@@ -618,6 +1211,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       transitionTarget,
       tokens,
       effectiveSeedHex,
+      effectiveStyle,
       systemDynamicColor,
       effectiveIsDark,
       effectiveIsAmoled,
@@ -625,10 +1219,16 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currentLux,
       hasHardwareLightSensor,
       isWithinNightWindow,
+      activeTrial,
       updateSettings,
       switchDesignSystemWithAnimation,
       applyCourseClassCode,
       refreshSystemDynamicColor,
+      startThemeTrial,
+      markThemeTrialOrbArrived,
+      dismissThemeTrial,
+      cancelThemeTrial,
+      commitThemeTrial,
     ]
   );
 
@@ -638,8 +1238,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       <DesignSystemTransitionOverlay
         targetMode={transitionTarget}
         phase={transitionPhase}
-        tokens={tokens}
-        seedHex={effectiveSeedHex}
+        tokens={transitionOverlayPreview?.tokens ?? tokens}
+        seedHex={transitionOverlayPreview?.seedHex ?? effectiveSeedHex}
       />
     </ThemeContext.Provider>
   );

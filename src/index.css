@@ -22,6 +22,25 @@ body {
     color 240ms cubic-bezier(0.2, 0, 0, 1);
 }
 
+/* Suppress all CSS transitions for 1 frame during instant theme/palette switches (avoids 160+ simultaneous animations). */
+.nsac-instant-theme,
+.nsac-instant-theme *,
+.nsac-instant-theme *::before,
+.nsac-instant-theme *::after {
+  transition: none !important;
+}
+
+/* Expose resolved bottom safe-area inset as a typed length so JS can subtract it without reflow. */
+@property --nsac-safe-bottom {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
+:root {
+  --nsac-safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
 /* Horizontal clipping lives on <html> only: it propagates to the viewport. Setting it on <body>
  * too turns body into its own scroll container, which breaks the sticky desktop rail. */
 html {
@@ -238,7 +257,7 @@ code {
   z-index: 40;
   min-height: 60px;
   padding: calc(env(safe-area-inset-top, 0px) + 6px) 14px 6px;
-  background-color: var(--nsac-bar-bg-glass, var(--m3-surface));
+  background-color: var(--nsac-bar-bg-glass, color-mix(in srgb, var(--m3-surface) 60%, transparent));
   backdrop-filter: blur(12px) saturate(140%);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   transform: translateZ(0);
@@ -278,22 +297,81 @@ code {
   z-index: 50;
 }
 
-/* Low-end hardware optimization (<= 4 cores or <= 3GB RAM): eliminate full-screen GPU blur readbacks */
+/* Low-end hardware optimization (<= 4 cores or <= 3GB RAM): eliminate full-screen GPU blur readbacks,
+   infinite pulse/shimmer animations, and expensive multi-layer shadows while keeping modal/sheet
+   transitions pure transform + opacity. */
 html.n2sac-low-end .nsac-top-bar,
+html.n2sac-low-end .nsac-pushed-page-bar,
 html.n2sac-low-end .nsac-floating-bottom-pill,
-html.n2sac-low-end .nsac-chat-menu-scrim {
+html.n2sac-low-end .nsac-chat-menu-scrim,
+html.n2sac-low-end .nsac-boletim-toolbar {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
-html.n2sac-low-end .n2sac-crown-halo {
+html.n2sac-low-end .n2sac-crown-halo,
+html.n2sac-low-end .nsac-ten-suspense,
+html.n2sac-low-end .nsac-ten-sunburst-steady,
+html.n2sac-low-end .nsac-perfect-ten-badge::after,
+html.n2sac-low-end .aosp-ripple-1,
+html.n2sac-low-end .aosp-ripple-2,
+html.n2sac-low-end .n2sac-veil__haze,
+html.n2sac-low-end .n2sac-veil__sweep,
+html.n2sac-low-end .n2sac-veil__grain,
+html.n2sac-low-end .dev-post-flash {
   animation: none !important;
 }
-html.n2sac-low-end .nsac-top-bar {
+html.n2sac-low-end .nsac-perfect-ten-badge::after,
+html.n2sac-low-end .aosp-ripple-1,
+html.n2sac-low-end .aosp-ripple-2 {
+  display: none !important;
+}
+html.n2sac-low-end .m3-skeleton {
+  animation: none !important;
+  opacity: 0.72;
+}
+html.n2sac-low-end .n2sac-veil__haze,
+html.n2sac-low-end .n2sac-veil__sweep,
+html.n2sac-low-end .n2sac-veil__grain {
+  will-change: auto !important;
+}
+html.n2sac-low-end .n2sac-veil__grain {
+  mix-blend-mode: normal !important;
+  opacity: 0.24;
+}
+html.n2sac-low-end .nsac-aosp-highlight {
+  animation: none !important;
+  outline: 2px solid var(--m3-primary, #7C4DFF);
+  outline-offset: 2px;
+}
+html.n2sac-low-end .nsac-chat-emoji-burst,
+html.n2sac-low-end .nsac-chat-heart-burst {
+  filter: none !important;
+}
+html.n2sac-low-end .nsac-top-bar,
+html.n2sac-low-end .nsac-pushed-page-bar {
   background-color: color-mix(in srgb, var(--m3-surface) 96%, transparent);
+}
+html.n2sac-low-end .nsac-boletim-toolbar {
+  background-color: var(--m3-surface-container-low, var(--m3-surface)) !important;
 }
 html.n2sac-low-end .nsac-floating-bottom-pill {
   background-color: color-mix(in srgb, var(--m3-surface-container-high) 97%, transparent);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28);
+}
+html.n2sac-low-end .m3-modal-surface {
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
+}
+html.n2sac-low-end .nsac-chat-jump,
+html.n2sac-low-end .nsac-chat-notice {
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
+}
+html.n2sac-low-end .m3-modal-backdrop,
+html.n2sac-low-end .m3-modal-backdrop-exit,
+html.n2sac-low-end .m3-modal-dialog-enter,
+html.n2sac-low-end .m3-modal-dialog-exit {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  filter: none !important;
 }
 
 @media (min-width: 920px) {
@@ -735,12 +813,29 @@ html.n2sac-low-end .nsac-floating-bottom-pill {
   }
 }
 
+@keyframes m3FadeScaleOut {
+  from {
+    scale: 1;
+  }
+  to {
+    scale: 0.94;
+  }
+}
+
+.m3-modal-surface {
+  border-radius: 28px;
+  overflow: hidden;
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.28),
+    0 2px 8px rgba(0, 0, 0, 0.16);
+}
+
 .m3-modal-backdrop {
   animation: m3FadeIn 150ms linear both;
 }
 
 .m3-modal-backdrop-exit {
-  animation: m3FadeOut 200ms linear both;
+  animation: m3FadeOut 160ms cubic-bezier(0.3, 0, 0.8, 0.15) both;
   pointer-events: none;
 }
 
@@ -751,7 +846,9 @@ html.n2sac-low-end .nsac-floating-bottom-pill {
 }
 
 .m3-modal-dialog-exit {
-  animation: m3FadeOut 75ms linear both;
+  animation:
+    m3FadeOut 160ms cubic-bezier(0.3, 0, 0.8, 0.15) both,
+    m3FadeScaleOut 160ms cubic-bezier(0.3, 0, 0.8, 0.15) both;
   pointer-events: none;
 }
 
@@ -1015,7 +1112,9 @@ html[data-vt='axis-z-backward']::view-transition-new(root) {
 @media (prefers-reduced-motion: reduce) {
   .m3-page-transition,
   .m3-modal-dialog-enter,
-  .m3-modal-backdrop {
+  .m3-modal-dialog-exit,
+  .m3-modal-backdrop,
+  .m3-modal-backdrop-exit {
     animation-duration: 1ms;
   }
 }
@@ -1306,7 +1405,6 @@ html[data-design-system='material-you'] .nsac-official-table-wrapper {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  transition: left 320ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .nsac-overlay-page-content {
@@ -1584,8 +1682,9 @@ html.nsac-ime-open .nsac-overlay-page-content {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  /* Keyboard still covering the visible area: the footer sits on top of it. */
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--nsac-ime-inset, 0px));
+  /* Bottom safe-area only — keyboard pinning is handled on the GPU compositor by
+     `useKeyboardPinnedBar` so the composer is never double-offset by `--nsac-ime-inset`. */
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   box-sizing: border-box;
   overscroll-behavior: contain;
 }
@@ -1831,6 +1930,16 @@ html.nsac-ime-open .nsac-overlay-page-content {
   30% { translate: 0 -6px; opacity: 1; }
 }
 
+.nsac-chat-floating {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+
 .nsac-chat-jump {
   position: absolute;
   right: 16px;
@@ -1876,6 +1985,7 @@ html.nsac-ime-open .nsac-overlay-page-content {
   bottom: 12px;
   translate: -50% 0;
   z-index: 5;
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1970,9 +2080,11 @@ html.nsac-ime-open .nsac-overlay-page-content {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: left 300ms var(--m3-spring-default-spatial, ease);
 }
 .nsac-pushed-page-bar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -1980,6 +2092,10 @@ html.nsac-ime-open .nsac-overlay-page-content {
   min-height: 64px;
   padding: calc(env(safe-area-inset-top, 0px) + 6px) 16px 6px 6px;
   box-sizing: border-box;
+  background-color: var(--nsac-bar-bg-glass, color-mix(in srgb, var(--m3-surface) 60%, transparent));
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  transform: translateZ(0);
 }
 .nsac-pushed-page-scroll {
   flex: 1;
@@ -2124,13 +2240,27 @@ html.nsac-ime-open .nsac-overlay-page-content {
 
 @keyframes devNovoPulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--m3-primary, #10b981) 45%, transparent);
+    transform: scale(1);
+    opacity: 0.45;
   }
   50% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--m3-primary, #10b981) 0%, transparent);
+    transform: scale(1.32, 1.55);
+    opacity: 0;
   }
 }
 .dev-novo-badge {
+  position: relative;
+  isolation: isolate;
+}
+.dev-novo-badge::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: var(--m3-primary, #10b981);
+  pointer-events: none;
+  z-index: -1;
+  will-change: transform, opacity;
   animation: devNovoPulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
@@ -2222,6 +2352,7 @@ html.nsac-ime-open .nsac-overlay-page-content {
 }
 
 html.n2sac-low-end .dev-novo-badge,
+html.n2sac-low-end .dev-novo-badge::after,
 html.n2sac-low-end .dev-pinned-shimmer::after {
   animation: none !important;
 }
@@ -2283,4 +2414,33 @@ html.nsac-theme-ripple::view-transition-new(root) {
     outline: 2px solid var(--m3-primary, #7C4DFF);
     outline-offset: 2px;
   }
+}
+
+/* Performance containment & compositor isolation utilities (zero visual change) */
+.nsac-settings-deferred-section {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 420px;
+  contain-intrinsic-size: auto 420px;
+}
+
+.nsac-subject-card-slot {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 158px;
+  contain-intrinsic-size: auto 158px;
+  contain: layout style;
+}
+
+.dev-post-slot {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 320px;
+  contain-intrinsic-size: auto 320px;
+  contain: layout style;
+}
+
+.nsac-boletim-toolbar {
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  transform: translateZ(0);
+  contain: layout style paint;
+  isolation: isolate;
 }

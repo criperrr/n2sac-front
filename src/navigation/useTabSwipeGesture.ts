@@ -47,19 +47,45 @@ export function useTabSwipeGesture(
     let startTime = 0;
     let locked: 'none' | 'horizontal' | 'vertical' = 'none';
     let lastDx = 0;
+    let lastClamped = 0;
     let tracking = false;
+    let resetTimer: number | null = null;
+    let commitTimer: number | null = null;
+
+    const clearTimers = () => {
+      if (resetTimer !== null) {
+        window.clearTimeout(resetTimer);
+        resetTimer = null;
+      }
+      if (commitTimer !== null) {
+        window.clearTimeout(commitTimer);
+        commitTimer = null;
+      }
+    };
+
+    const clearInlineStyles = () => {
+      el.style.transition = '';
+      el.style.transform = '';
+      el.style.opacity = '';
+      el.style.willChange = '';
+    };
 
     const resetTransform = (animate: boolean) => {
       if (!el) return;
+      clearTimers();
       if (animate) {
         el.style.transition = 'transform 220ms cubic-bezier(0.2, 0, 0, 1)';
         el.style.transform = '';
-        window.setTimeout(() => {
-          if (el) el.style.transition = '';
+        el.style.opacity = '';
+        resetTimer = window.setTimeout(() => {
+          resetTimer = null;
+          if (el.isConnected) {
+            el.style.transition = '';
+            el.style.willChange = '';
+          }
         }, 230);
       } else {
-        el.style.transition = '';
-        el.style.transform = '';
+        clearInlineStyles();
       }
     };
 
@@ -74,13 +100,16 @@ export function useTabSwipeGesture(
       }
       if (hasHorizontalScrollableAncestor(e.target, el)) return;
 
+      clearTimers();
       tracking = true;
       locked = 'none';
       startX = touch.clientX;
       startY = touch.clientY;
       startTime = performance.now();
       lastDx = 0;
+      lastClamped = 0;
       el.style.transition = '';
+      el.style.opacity = '';
     };
 
     const onTouchMove = (e: TouchEvent) => {
@@ -95,6 +124,7 @@ export function useTabSwipeGesture(
         if (absX < LOCK_SLOP_PX && absY < LOCK_SLOP_PX) return;
         if (absX > absY * 1.25) {
           locked = 'horizontal';
+          el.style.willChange = 'transform';
         } else {
           locked = 'vertical';
           tracking = false;
@@ -108,6 +138,7 @@ export function useTabSwipeGesture(
         const canGo = goingNext ? currentIdx < SWIPE_TABS.length - 1 : currentIdx > 0;
         const resistance = canGo ? 0.42 : 0.14;
         const clamped = Math.max(-MAX_DRAG_PREVIEW_PX, Math.min(MAX_DRAG_PREVIEW_PX, dx * resistance));
+        lastClamped = clamped;
         el.style.transform = `translate3d(${clamped.toFixed(1)}px, 0, 0)`;
       }
     };
@@ -130,8 +161,19 @@ export function useTabSwipeGesture(
         const targetIdx = direction === 'next' ? currentIdx + 1 : currentIdx - 1;
         const targetTab = SWIPE_TABS[targetIdx];
         if (targetTab) {
-          resetTransform(false);
+          // Keep the outgoing surface gliding in the swipe direction while React commits & paints
+          // the incoming tab, avoiding an abrupt snapback to 0px before the next tab mounts.
+          clearTimers();
+          const exitOffset = lastClamped + (direction === 'next' ? -24 : 24);
+          el.style.transition = 'transform 140ms cubic-bezier(0.2, 0, 0, 1), opacity 140ms ease-out';
+          el.style.transform = `translate3d(${exitOffset.toFixed(1)}px, 0, 0)`;
+          el.style.opacity = '0.72';
           onSwipeTab(targetTab, direction);
+          // Safety cleanup in case the caller keeps the same DOM node mounted.
+          commitTimer = window.setTimeout(() => {
+            commitTimer = null;
+            if (el.isConnected) clearInlineStyles();
+          }, 180);
           return;
         }
       }
@@ -152,12 +194,14 @@ export function useTabSwipeGesture(
     el.addEventListener('touchcancel', onTouchCancel, { passive: true });
 
     return () => {
+      clearTimers();
       el.removeEventListener('touchstart', onTouchStart);
       el.removeEventListener('touchmove', onTouchMove);
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('touchcancel', onTouchCancel);
-      el.style.transition = '';
-      el.style.transform = '';
+      if (el.isConnected) {
+        clearInlineStyles();
+      }
     };
   }, [surfaceRef, activeTab, onSwipeTab, enabled]);
 }

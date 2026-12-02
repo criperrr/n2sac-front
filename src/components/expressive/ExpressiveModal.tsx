@@ -7,9 +7,14 @@ import { IconShapeContainer } from './ExpressivePrimitives';
 import { ShimmerVeil } from './ShimmerVeil';
 import { useBackLayer } from '../../navigation/backStack';
 import { DURATION, EASING, PATTERN, prefersReducedMotion, spring } from '../../theme/motion';
+import { animateElementSizeMorph } from '../../theme/contentSizeMorph';
 
-const EXIT_ANIMATION_MS = 220;
+const EXIT_ANIMATION_MS = 160;
 const SURFACE_RADIUS = 32;
+
+function isLowEndDevice(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+}
 
 /**
  * Compositor-only container transform keyframes (GPU `transform` + `opacity`, no `clip-path`).
@@ -30,10 +35,42 @@ function containerKeyframes(origin: HTMLElement, surface: HTMLElement): [Keyfram
 }
 
 /**
+ * Computes a pre-scale elliptical border-radius (`rx / ry`) that compensates for non-uniform
+ * `scale(sx, sy)` during FLIP container morphs, preventing ~4px rectangular corner squash
+ * when morphing between a tall modal and a small circular orb or pill card.
+ */
+function compensatedBorderRadius(
+  targetRadius: number,
+  targetWidth: number,
+  targetHeight: number,
+  sx: number,
+  sy: number
+): string {
+  const clamped = Math.max(0, Math.min(targetRadius, targetWidth / 2, targetHeight / 2));
+  const rx = clamped / Math.max(0.05, sx);
+  const ry = clamped / Math.max(0.05, sy);
+  return `${rx.toFixed(1)}px / ${ry.toFixed(1)}px`;
+}
+
+export interface ModalMorphRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  borderRadius?: number;
+  backgroundColor?: string;
+}
+
+export interface ModalCloseOptions {
+  /** Smoothly morphs the dialog surface into this target rect while blurring & discarding content. */
+  morphToRect?: ModalMorphRect;
+}
+
+/**
  * Centered portal dialog sharing the exact look & motion of the subject details popup
  * (`m3-modal-*` enter/exit animations, blurred scrim, Escape + scrim dismissal, body scroll lock).
  *
- * `children` receives `close(next?)`: it plays the exit animation, then runs `next`
+ * `children` receives `close(next?, options?)`: it plays the exit animation, then runs `next`
  * (or `onClose` when omitted), so in-dialog actions never cut the animation short.
  */
 export const ExpressiveModal: React.FC<{
@@ -49,11 +86,18 @@ export const ExpressiveModal: React.FC<{
    */
   originEl?: HTMLElement | null;
   /**
+   * Explicit viewport rect to morph FROM on mount (e.g. when returning from a floating trial dock
+   * whose DOM node unmounts during handoff). Runs a full GPU FLIP + iOS blur-unblur entrance.
+   */
+  originRect?: ModalMorphRect | null;
+  /**
    * When set, covers the entire dialog surface with the Circle-to-Search loading veil while true
    * (smoothly braking out when false), keeping the close button layered on top of the veil.
    */
   loadingVeil?: boolean;
-  children: (close: (next?: () => void) => void) => React.ReactNode;
+  /** Optional inline styles merged onto the dialog surface container (e.g. scoped profile theme colors). */
+  surfaceStyle?: React.CSSProperties;
+  children: (close: (next?: () => void, options?: ModalCloseOptions) => void) => React.ReactNode;
 }> = ({
   ariaLabel,
   onClose,
@@ -61,19 +105,26 @@ export const ExpressiveModal: React.FC<{
   zIndex = 9999,
   dismissible = true,
   originEl = null,
+  originRect = null,
   loadingVeil,
+  surfaceStyle,
   children,
 }) => {
   const { tokens } = useM3Theme();
-  const [isClosing, setIsClosing] = useState(false);
+  const [closingMode, setClosingMode] = useState<'none' | 'css' | 'waapi'>('none');
+  const isClosing = closingMode !== 'none';
   // Delay showing the loading veil by 140ms so fast responses (<140ms) never mount/unmount
   // oversized shimmer layers mid-opening animation.
   const [delayedVeilActive, setDelayedVeilActive] = useState(false);
   const [veilVisible, setVeilVisible] = useState(false);
   const closingRef = useRef(false);
+  const openingRef = useRef(!prefersReducedMotion());
   const surfaceRef = useRef<HTMLDivElement>(null);
   const scrimRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const heightMorphAnimRef = useRef<Animation | null>(null);
+  const morphRafRef = useRef(0);
+  const lastSurfaceHeightRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!loadingVeil) {
@@ -84,45 +135,393 @@ export const ExpressiveModal: React.FC<{
     return () => window.clearTimeout(timer);
   }, [loadingVeil]);
   // Freeze the opening origin for this dialog's lifetime so parent re-renders or inner clicks
-  // never drop `originEl` and re-trigger the CSS fade-enter animation mid-session.
+  // never drop `originEl` / `originRect` and re-trigger the CSS fade-enter animation mid-session.
   const [capturedOrigin] = useState<HTMLElement | null>(() => originEl);
-  const useContainerTransform = Boolean(capturedOrigin) && !prefersReducedMotion();
+  const [capturedOriginRect] = useState<ModalMorphRect | null>(() => originRect);
+  const useContainerTransform = Boolean(capturedOrigin || capturedOriginRect) && !prefersReducedMotion();
 
-  // Container transform, enter: the surface grows from the origin on the default spatial spring
-  // while the incoming content fades in over the first 25% (MDC FADE_MODE_IN).
+  // Container transform, enter:
+  // - From explicit `originRect` (e.g. ThemeTrialDock -> Profile modal): pure GPU FLIP morph
+  //   with compensated corner radius (zero per-frame blur filter stalls, zero `fill: 'both'` lock).
+  // - From `originEl`: standard M3 spatial container transform.
+  // - Standard CSS enter: tracks opening completion so ResizeObserver height morph stays gated off
+  //   until the entrance settles.
   useLayoutEffect(() => {
     const surface = surfaceRef.current;
-    if (!useContainerTransform || !capturedOrigin || !surface) return;
+    if (!surface || prefersReducedMotion()) {
+      openingRef.current = false;
+      return;
+    }
+
+    const markOpened = () => {
+      openingRef.current = false;
+      if (surface.isConnected && !closingRef.current) {
+        lastSurfaceHeightRef.current = surface.offsetHeight;
+      }
+    };
+
+    if (!useContainerTransform) {
+      const onEnd = (e: AnimationEvent) => {
+        if (e.target === surface) markOpened();
+      };
+      surface.addEventListener('animationend', onEnd);
+      const fallback = window.setTimeout(markOpened, 380);
+      return () => {
+        surface.removeEventListener('animationend', onEnd);
+        window.clearTimeout(fallback);
+      };
+    }
+
+    if (capturedOriginRect) {
+      const to = surface.getBoundingClientRect();
+      if (to.width > 0 && to.height > 0) {
+        const dx = capturedOriginRect.left + capturedOriginRect.width / 2 - (to.left + to.width / 2);
+        const dy = capturedOriginRect.top + capturedOriginRect.height / 2 - (to.top + to.height / 2);
+        const sx = Math.max(0.12, capturedOriginRect.width / to.width);
+        const sy = Math.max(0.12, capturedOriginRect.height / to.height);
+        const { easing, duration: springDur } = spring('defaultSpatial');
+        const duration = Math.min(420, Math.max(320, springDur));
+        const lowEnd = isLowEndDevice();
+
+        const fromFrame: Keyframe = {
+          transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
+          opacity: 0.94,
+        };
+        const toFrame: Keyframe = {
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+          opacity: 1,
+        };
+        if (!lowEnd) {
+          fromFrame.borderRadius = compensatedBorderRadius(
+            capturedOriginRect.borderRadius ?? SURFACE_RADIUS,
+            capturedOriginRect.width,
+            capturedOriginRect.height,
+            sx,
+            sy
+          );
+          toFrame.borderRadius = `${SURFACE_RADIUS}px / ${SURFACE_RADIUS}px`;
+        }
+        if (capturedOriginRect.backgroundColor && !lowEnd) {
+          fromFrame.backgroundColor = capturedOriginRect.backgroundColor;
+          toFrame.backgroundColor = getComputedStyle(surface).backgroundColor;
+        }
+
+        surface.style.willChange = 'transform, opacity';
+        const surfaceAnim = surface.animate([fromFrame, toFrame], {
+          duration,
+          easing,
+          fill: 'backwards',
+        });
+        surfaceAnim.finished
+          .catch(() => {})
+          .finally(() => {
+            surface.style.willChange = '';
+            markOpened();
+          });
+
+        const content = contentRef.current;
+        if (content) {
+          content.style.willChange = 'transform, opacity';
+          const contentAnim = content.animate(
+            [
+              { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.96)' },
+              { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+            ],
+            { duration: Math.round(duration * 0.85), easing: EASING.emphasizedDecelerate, fill: 'backwards' }
+          );
+          contentAnim.finished
+            .catch(() => {})
+            .finally(() => {
+              content.style.willChange = '';
+            });
+        }
+      } else {
+        markOpened();
+      }
+      return;
+    }
+
+    if (!capturedOrigin) {
+      markOpened();
+      return;
+    }
     const { easing, duration } = spring('defaultSpatial');
-    surface.animate(containerKeyframes(capturedOrigin, surface), { duration, easing });
+    surface.style.willChange = 'transform, opacity';
+    const surfaceAnim = surface.animate(containerKeyframes(capturedOrigin, surface), {
+      duration,
+      easing,
+      fill: 'backwards',
+    });
+    surfaceAnim.finished
+      .catch(() => {})
+      .finally(() => {
+        surface.style.willChange = '';
+        markOpened();
+      });
     contentRef.current?.animate(
       [{ opacity: 0 }, { opacity: 1, offset: PATTERN.containerFadeInEnd }, { opacity: 1 }],
-      { duration, easing: EASING.linear }
+      { duration, easing: EASING.linear, fill: 'backwards' }
     );
     // Mount-only: the transform belongs to the opening of this dialog.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Targeted M3 Expressive height morph on `surfaceRef` (1 single ResizeObserver on `contentRef`).
+  // Inner children stay opted out via `data-no-size-morph` (zero per-node observer overhead), while
+  // the dialog box itself springs smoothly whenever content grows/shrinks (e.g. loading -> ready,
+  // Profile <-> Followers/Following, or confirmBlock banners).
+  // All DOM height mutations are deferred into `requestAnimationFrame` and gated off during
+  // opening/closing so ResizeObserver never triggers synchronous layout feedback loops.
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    const content = contentRef.current;
+    if (!surface || !content || typeof ResizeObserver === 'undefined') return;
+
+    lastSurfaceHeightRef.current = surface.offsetHeight;
+    let firstObservation = true;
+
+    const scheduleMorph = () => {
+      if (morphRafRef.current) {
+        cancelAnimationFrame(morphRafRef.current);
+      }
+      morphRafRef.current = requestAnimationFrame(() => {
+        morphRafRef.current = 0;
+        if (closingRef.current || !surface.isConnected) return;
+        if (openingRef.current) {
+          lastSurfaceHeightRef.current = surface.offsetHeight;
+          return;
+        }
+
+        const activeAnim = heightMorphAnimRef.current;
+        let fromH: number | null = lastSurfaceHeightRef.current;
+        if (activeAnim && activeAnim.playState === 'running') {
+          const liveH = parseFloat(getComputedStyle(surface).height);
+          if (Number.isFinite(liveH) && liveH > 0) {
+            fromH = liveH;
+          }
+          heightMorphAnimRef.current = null;
+          activeAnim.cancel();
+        }
+
+        const toH = surface.offsetHeight;
+        lastSurfaceHeightRef.current = toH;
+
+        if (prefersReducedMotion()) return;
+        if (fromH === null || fromH <= 0 || toH <= 0 || Math.abs(toH - fromH) < 2) return;
+
+        const w = surface.offsetWidth;
+        const anim = animateElementSizeMorph(surface, { w, h: fromH }, { w, h: toH });
+        if (!anim) return;
+        heightMorphAnimRef.current = anim;
+        const clearIfCurrent = () => {
+          if (heightMorphAnimRef.current === anim) {
+            heightMorphAnimRef.current = null;
+          }
+        };
+        anim.finished.catch(() => {}).finally(clearIfCurrent);
+      });
+    };
+
+    const ro = new ResizeObserver(() => {
+      if (closingRef.current || !surface.isConnected) return;
+      if (firstObservation) {
+        firstObservation = false;
+        lastSurfaceHeightRef.current = surface.offsetHeight;
+        return;
+      }
+      if (openingRef.current) {
+        lastSurfaceHeightRef.current = surface.offsetHeight;
+        return;
+      }
+      scheduleMorph();
+    });
+
+    ro.observe(content);
+    return () => {
+      ro.disconnect();
+      if (morphRafRef.current) {
+        cancelAnimationFrame(morphRafRef.current);
+        morphRafRef.current = 0;
+      }
+      heightMorphAnimRef.current?.cancel();
+      heightMorphAnimRef.current = null;
+    };
+  }, []);
+
   const close = useCallback(
-    (next?: () => void) => {
+    (next?: () => void, options?: ModalCloseOptions) => {
       if (closingRef.current) return;
       closingRef.current = true;
-      setIsClosing(true);
+      openingRef.current = false;
+      if (morphRafRef.current) {
+        cancelAnimationFrame(morphRafRef.current);
+        morphRafRef.current = 0;
+      }
+
       const finish = next ?? onClose;
       const surface = surfaceRef.current;
-      // Container transform, return: shrink back into the origin if it is still on screen.
+      const scrim = scrimRef.current;
+
+      // Freeze live height when closing mid-morph so cancelling the height animation never snaps.
+      const activeMorph = heightMorphAnimRef.current;
+      heightMorphAnimRef.current = null;
+      if (activeMorph && activeMorph.playState === 'running' && surface) {
+        const liveH = surface.getBoundingClientRect().height;
+        activeMorph.cancel();
+        if (Number.isFinite(liveH) && liveH > 0) {
+          surface.style.height = `${liveH}px`;
+        }
+      } else {
+        activeMorph?.cancel();
+      }
+
+      if (surface) surface.style.pointerEvents = 'none';
+      if (scrim) scrim.style.pointerEvents = 'none';
+
+      // Parallel morph-to-orb exit (e.g. ProfileViewer -> Floating Theme Trial Orb):
+      // Surface shrinks via pure GPU FLIP + compensated circular borderRadius into the target
+      // orb rect while inner content fades cleanly via opacity/scale (zero per-frame blur).
+      if (options?.morphToRect && surface && !prefersReducedMotion()) {
+        const to = options.morphToRect;
+        const from = surface.getBoundingClientRect();
+        const duration = 360;
+
+        if (from.width > 0 && from.height > 0) {
+          setClosingMode('waapi');
+
+          if (scrim) {
+            for (const a of scrim.getAnimations()) a.cancel();
+            scrim.animate([{ opacity: 1 }, { opacity: 0 }], {
+              duration: 200,
+              easing: EASING.standardAccelerate,
+              fill: 'forwards',
+            });
+          }
+
+          const dx = to.left + to.width / 2 - (from.left + from.width / 2);
+          const dy = to.top + to.height / 2 - (from.top + from.height / 2);
+          const sx = Math.max(0.08, to.width / from.width);
+          const sy = Math.max(0.08, to.height / from.height);
+          const lowEnd = isLowEndDevice();
+          const startFrame: Keyframe = {
+            transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+            opacity: 1,
+            offset: 0,
+          };
+          const endFrame: Keyframe = {
+            transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
+            opacity: lowEnd || !to.backgroundColor ? 0 : 1,
+            offset: 1,
+          };
+          if (!lowEnd) {
+            const computed = getComputedStyle(surface);
+            const endRadius = compensatedBorderRadius(
+              to.borderRadius ?? SURFACE_RADIUS,
+              to.width,
+              to.height,
+              sx,
+              sy
+            );
+            startFrame.borderRadius = `${SURFACE_RADIUS}px / ${SURFACE_RADIUS}px`;
+            startFrame.borderColor = computed.borderColor;
+            endFrame.borderRadius = endRadius;
+            endFrame.borderColor = 'transparent';
+            if (to.backgroundColor) {
+              startFrame.backgroundColor = computed.backgroundColor;
+              endFrame.backgroundColor = to.backgroundColor;
+            }
+          }
+
+          surface.style.willChange = 'transform, opacity';
+          for (const a of surface.getAnimations()) a.cancel();
+          const surfaceAnim = surface.animate([startFrame, endFrame], {
+            duration,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'forwards',
+          });
+
+          const content = contentRef.current;
+          if (content) {
+            content.style.willChange = 'transform, opacity';
+            content.animate(
+              [
+                { opacity: 1, transform: 'scale(1)', offset: 0 },
+                { opacity: 0, transform: 'scale(0.92)', offset: 0.45 },
+                { opacity: 0, transform: 'scale(0.9)', offset: 1 },
+              ],
+              {
+                duration,
+                easing: EASING.standardAccelerate,
+                fill: 'forwards',
+              }
+            );
+            window.setTimeout(() => {
+              if (content.isConnected) content.style.visibility = 'hidden';
+            }, Math.round(duration * 0.48));
+          }
+
+          let done = false;
+          const complete = () => {
+            if (done) return;
+            done = true;
+            finish();
+          };
+          surfaceAnim.finished.catch(() => {}).finally(complete);
+          window.setTimeout(complete, duration + 40);
+          return;
+        }
+      }
+
+      // Container transform, return: shrink back into the origin if it is still on screen,
+      // fading smoothly to opacity 0 synchronized with a single WAAPI scrim fade.
       if (useContainerTransform && capturedOrigin?.isConnected && surface) {
+        setClosingMode('waapi');
         const [collapsed, expanded] = containerKeyframes(capturedOrigin, surface);
         const duration = DURATION.medium1;
-        surface.animate([expanded, collapsed], { duration, easing: EASING.emphasizedAccelerate, fill: 'forwards' });
+
+        if (scrim) {
+          for (const a of scrim.getAnimations()) a.cancel();
+          scrim.animate([{ opacity: 1 }, { opacity: 0 }], {
+            duration,
+            easing: EASING.standardAccelerate,
+            fill: 'forwards',
+          });
+        }
+
+        for (const a of surface.getAnimations()) a.cancel();
+        const surfaceAnim = surface.animate([expanded, { ...collapsed, opacity: 0 }], {
+          duration,
+          easing: EASING.emphasizedAccelerate,
+          fill: 'forwards',
+        });
         contentRef.current?.animate([{ opacity: 1 }, { opacity: 0, offset: 0.4 }, { opacity: 0 }], {
           duration,
           fill: 'forwards',
         });
-        window.setTimeout(finish, duration);
+
+        let done = false;
+        const complete = () => {
+          if (done) return;
+          done = true;
+          finish();
+        };
+        surfaceAnim.finished.catch(() => {}).finally(complete);
+        window.setTimeout(complete, duration + 40);
         return;
       }
-      window.setTimeout(finish, EXIT_ANIMATION_MS);
+
+      // Standard modal exit (or fallback when opened from `originRect` / disconnected origin).
+      setClosingMode('css');
+      if (useContainerTransform && surface && !prefersReducedMotion()) {
+        surface.animate(
+          [
+            { transform: 'translate3d(0px, 0px, 0) scale(1)', opacity: 1 },
+            { transform: 'translate3d(0px, 12px, 0) scale(0.94)', opacity: 0 },
+          ],
+          { duration: EXIT_ANIMATION_MS, easing: EASING.emphasizedAccelerate, fill: 'forwards' }
+        );
+      }
+      window.setTimeout(finish, prefersReducedMotion() ? 0 : EXIT_ANIMATION_MS);
     },
     [onClose, capturedOrigin, useContainerTransform]
   );
@@ -134,6 +533,12 @@ export const ExpressiveModal: React.FC<{
     (source) => {
       if (source === 'gesture') {
         closingRef.current = true;
+        if (morphRafRef.current) {
+          cancelAnimationFrame(morphRafRef.current);
+          morphRafRef.current = 0;
+        }
+        heightMorphAnimRef.current?.cancel();
+        heightMorphAnimRef.current = null;
         onClose();
       } else {
         close();
@@ -165,34 +570,52 @@ export const ExpressiveModal: React.FC<{
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        // Keeps the dialog below the status bar and above the software keyboard.
+        // Keep the dialog centered without pushing it upward when the software keyboard overlays.
         padding:
-          'calc(16px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px) + var(--nsac-ime-height, 0px))',
-        transition: 'padding-bottom 120ms linear',
+          'calc(16px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px))',
+        pointerEvents: isClosing ? 'none' : 'auto',
       }}
     >
       <div
         ref={scrimRef}
         aria-hidden="true"
         onClick={dismissible ? () => close() : undefined}
-        className={isClosing ? 'm3-modal-backdrop-exit' : 'm3-modal-backdrop'}
+        className={
+          closingMode === 'css'
+            ? 'm3-modal-backdrop-exit'
+            : closingMode === 'none'
+              ? 'm3-modal-backdrop'
+              : undefined
+        }
         style={{
           position: 'absolute',
           inset: 0,
           // M3 scrim: plain dim, no blur. A backdrop blur under a scrolling dialog has to be
           // re-composited on every scroll frame (measured: ~35 dropped frames per 2s at 4x CPU).
           backgroundColor: 'rgba(0, 0, 0, 0.74)',
+          pointerEvents: isClosing ? 'none' : 'auto',
         }}
       />
       <div
         ref={surfaceRef}
-        className={useContainerTransform ? undefined : isClosing ? 'm3-modal-dialog-exit' : 'm3-modal-dialog-enter'}
+        className={[
+          'm3-modal-surface',
+          useContainerTransform
+            ? undefined
+            : closingMode === 'css'
+              ? 'm3-modal-dialog-exit'
+              : closingMode === 'none'
+                ? 'm3-modal-dialog-enter'
+                : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ')}
         style={{
           position: 'relative',
           width: '100%',
           maxWidth,
           maxHeight:
-            'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - var(--nsac-ime-height, 0px) - 32px)',
+            'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 32px)',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
@@ -202,6 +625,8 @@ export const ExpressiveModal: React.FC<{
           color: tokens.onSurface,
           border: `1px solid ${tokens.outlineVariant}`,
           boxShadow: '0 28px 72px rgba(0, 0, 0, 0.55)',
+          transition: 'background-color 220ms ease, border-color 220ms ease',
+          ...surfaceStyle,
         }}
       >
         <div
@@ -212,7 +637,7 @@ export const ExpressiveModal: React.FC<{
             overflowX: 'hidden',
             overscrollBehavior: 'contain',
             boxSizing: 'border-box',
-            padding: '22px 24px 28px',
+            padding: '22px 24px calc(28px + var(--nsac-ime-height, 0px))',
           }}
         >
           <div ref={contentRef} data-no-size-morph>

@@ -2,16 +2,23 @@ import React, { useEffect, useState, useRef } from 'react';
 import {
   computeSegmentedCorners,
   M3_SPRINGS,
-  useAnimatedCorners,
-  useSpringValue,
 } from '../../theme/springPhysics';
+import { animateSpringImperative } from '../../theme/springScheduler';
 import { useShapeMorph } from './ShapeMorph';
 import { useM3Theme } from '../../theme/ThemeContext';
 import type { IconShapeVariant } from '../../theme/materialYou';
 
+const SPRING_LESS_SPRINGY_TRANSITION =
+  'var(--m3-spring-less-springy-duration, 320ms) var(--m3-spring-less-springy, cubic-bezier(0.05, 0.7, 0.1, 1))';
+const SPRING_SPRINGY_TRANSITION =
+  'var(--m3-spring-springy-duration, 380ms) var(--m3-spring-springy, cubic-bezier(0.05, 0.7, 0.1, 1))';
+const SPRING_APERTURE_FOCUS_TRANSITION =
+  'var(--m3-spring-aperture-focus-duration, 280ms) var(--m3-spring-aperture-focus, cubic-bezier(0.05, 0.7, 0.1, 1))';
+
 /**
  * 1. AnimatedNumber (`T8RIN/ImageToolbox` + `Aperture` spring counter)
- * Smoothly interpolates numeric values with Hooke's law spring physics.
+ * Smoothly interpolates numeric values with Hooke's law spring physics imperatively via ref
+ * (0 React setState per frame, 0 rAF on initial mount when already at target).
  */
 export const AnimatedNumber: React.FC<{
   value: number;
@@ -28,15 +35,42 @@ export const AnimatedNumber: React.FC<{
   showPlusSign = false,
   className = '',
 }) => {
-  const animated = useSpringValue(value, M3_SPRINGS.numberGauge);
-  const formatted = animated.toFixed(decimals);
-  const sign = showPlusSign && animated > 0.01 ? '+' : '';
+  const ref = useRef<HTMLSpanElement>(null);
+  const currentRef = useRef<number>(value);
+  const lastTextRef = useRef<string>('');
+  const handleRef = useRef<object>({});
+
+  const format = (num: number) => {
+    const sign = showPlusSign && num > 0.01 ? '+' : '';
+    return `${prefix}${sign}${num.toFixed(decimals)}${suffix}`;
+  };
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const write = (num: number) => {
+      currentRef.current = num;
+      const text = format(num);
+      if (text !== lastTextRef.current) {
+        lastTextRef.current = text;
+        el.textContent = text;
+      }
+    };
+    return animateSpringImperative(
+      handleRef.current,
+      currentRef.current,
+      value,
+      M3_SPRINGS.numberGauge,
+      write
+    );
+  }, [value, decimals, prefix, suffix, showPlusSign]);
+
+  const initialText = format(currentRef.current);
+  lastTextRef.current = initialText;
+
   return (
-    <span className={className} data-no-size-morph style={{ fontVariantNumeric: 'tabular-nums' }}>
-      {prefix}
-      {sign}
-      {formatted}
-      {suffix}
+    <span ref={ref} className={className} data-no-size-morph style={{ fontVariantNumeric: 'tabular-nums' }}>
+      {initialText}
     </span>
   );
 };
@@ -202,8 +236,13 @@ export const IconShapeContainer: React.FC<{
     requestedVariant === 'random' ? randomShape : requestedVariant;
   const bg = containerColor ?? (isMaterialYou ? tokens.primaryContainer : tokens.surfaceContainer);
   const fg = contentColor ?? (isMaterialYou ? tokens.onPrimaryContainer : tokens.onSurface);
-  const rotation = useSpringValue(isMaterialYou && active ? 30 : 0, M3_SPRINGS.lessSpringy);
-  const scale = useSpringValue(isMaterialYou && active ? 1.08 : 1, M3_SPRINGS.springy);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
+  const rotation = isMaterialYou && active ? 30 : 0;
+  const scale = isMaterialYou && active ? 1.08 : 1;
   const morphPathRef = useRef<SVGPathElement>(null);
   const morphGroupRef = useRef<SVGGElement>(null);
   useShapeMorph(morphPathRef, morphGroupRef, morphing && isMaterialYou, 44);
@@ -289,6 +328,7 @@ export const IconShapeContainer: React.FC<{
           width: '100%',
           height: '100%',
           transform: `rotate(${rotation}deg) scale(${scale})`,
+          transition: designSystemFlipped ? 'none' : `transform ${SPRING_LESS_SPRINGY_TRANSITION}`,
         }}
       >
         {morphing ? (
@@ -344,6 +384,14 @@ export const ExpressiveSegmentedCard: React.FC<{
   const { tokens, isMaterialYou } = useM3Theme();
   const [isPressed, setIsPressed] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const prevSelectedRef = useRef(selected);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  const selectedChanged = prevSelectedRef.current !== selected;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+    prevSelectedRef.current = selected;
+  }, [isMaterialYou, selected]);
 
   const targetCorners = isMaterialYou
     ? computeSegmentedCorners(index, total, {
@@ -361,17 +409,22 @@ export const ExpressiveSegmentedCard: React.FC<{
         bottomStart: 14,
       };
 
-  const animatedBorderRadius = useAnimatedCorners(targetCorners, M3_SPRINGS.lessSpringy);
-  const scale = useSpringValue(
-    isMaterialYou
-      ? isPressed && !disabled && onClick
-        ? 0.982
-        : isHovered && !disabled && onClick
-          ? 1.006
-          : 1
-      : 1,
-    M3_SPRINGS.apertureFocus
-  );
+  const borderRadiusValue = `${Math.max(0, targetCorners.topStart).toFixed(1)}px ${Math.max(0, targetCorners.topEnd).toFixed(1)}px ${Math.max(0, targetCorners.bottomEnd).toFixed(1)}px ${Math.max(0, targetCorners.bottomStart).toFixed(1)}px`;
+  const scale = isMaterialYou
+    ? isPressed && !disabled && onClick
+      ? 0.982
+      : isHovered && !disabled && onClick
+        ? 1.006
+        : 1
+    : 1;
+  const isInteractive = Boolean(onClick) || selected || selectedChanged;
+  const baseCardTransition =
+    'background-color 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms cubic-bezier(0.16, 1, 0.3, 1)';
+  const cardTransition = designSystemFlipped
+    ? 'none'
+    : isMaterialYou && isInteractive
+      ? `${baseCardTransition}, border-radius ${SPRING_LESS_SPRINGY_TRANSITION}, transform ${SPRING_APERTURE_FOCUS_TRANSITION}`
+      : baseCardTransition;
 
   const bgMap: Record<typeof variant, string> = {
     default: selected
@@ -432,7 +485,7 @@ export const ExpressiveSegmentedCard: React.FC<{
       onPointerEnter={() => !disabled && setIsHovered(true)}
       className={`m3-segmented-card ${className}`}
       style={{
-        borderRadius: isMaterialYou ? animatedBorderRadius : '14px',
+        borderRadius: isMaterialYou ? borderRadiusValue : '14px',
         backgroundColor: bgMap[variant],
         color: fgMap[variant],
         border: `1px solid ${borderColor}`,
@@ -440,8 +493,7 @@ export const ExpressiveSegmentedCard: React.FC<{
         opacity: disabled ? 0.45 : 1,
         cursor: onClick && !disabled ? 'pointer' : 'default',
         animationDelay: `${Math.min(staggerIndex * 24, 240)}ms`,
-        transition:
-          'background-color 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms cubic-bezier(0.16, 1, 0.3, 1)',
+        transition: cardTransition,
         ...style,
       }}
     >
@@ -476,6 +528,11 @@ export const EnhancedMorphButton: React.FC<{
 }) => {
   const { tokens, isMaterialYou } = useM3Theme();
   const [pressed, setPressed] = useState(false);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
 
   const restRadius = isMaterialYou
     ? size === 'lg'
@@ -485,11 +542,8 @@ export const EnhancedMorphButton: React.FC<{
         : 18
     : 12;
   const pressedRadius = isMaterialYou ? (size === 'lg' ? 12 : 8) : 12;
-  const radius = useSpringValue(pressed && !disabled ? pressedRadius : restRadius, M3_SPRINGS.lessSpringy);
-  const scale = useSpringValue(
-    pressed && !disabled ? (isMaterialYou ? 0.96 : 0.988) : 1,
-    M3_SPRINGS.springy
-  );
+  const radius = pressed && !disabled ? pressedRadius : restRadius;
+  const scale = pressed && !disabled ? (isMaterialYou ? 0.96 : 0.988) : 1;
 
   const height = isMaterialYou
     ? size === 'lg'
@@ -576,7 +630,15 @@ export const EnhancedMorphButton: React.FC<{
         cursor: disabled ? 'not-allowed' : 'pointer',
         opacity: disabled ? 0.42 : 1,
         userSelect: 'none',
-        transition: 'background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), color 150ms ease, opacity 150ms ease',
+        transition: designSystemFlipped
+          ? 'none'
+          : [
+              'background-color 150ms cubic-bezier(0.16, 1, 0.3, 1)',
+              'color 150ms ease',
+              'opacity 150ms ease',
+              `border-radius ${SPRING_LESS_SPRINGY_TRANSITION}`,
+              `transform ${SPRING_SPRINGY_TRANSITION}`,
+            ].join(', '),
       }}
     >
       {icon && <span style={{ display: 'inline-flex', alignItems: 'center' }}>{icon}</span>}
@@ -725,8 +787,13 @@ const ConnectedSegmentButton: React.FC<{
   compact?: boolean;
   onClick: () => void;
 }> = ({ index, total, selected, label, badge, icon, scrollable, compact = false, onClick }) => {
-  const { tokens } = useM3Theme();
+  const { tokens, isMaterialYou } = useM3Theme();
   const [pressed, setPressed] = useState(false);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
 
   const isFirst = index === 0;
   const isLast = index === total - 1;
@@ -743,8 +810,8 @@ const ConnectedSegmentButton: React.FC<{
           bottomEnd: isLast ? pillR : 6,
         };
 
-  const borderRadius = useAnimatedCorners(targetCorners, M3_SPRINGS.lessSpringy);
-  const scaleX = useSpringValue(pressed ? 1.04 : selected ? 1.01 : 1, M3_SPRINGS.springy);
+  const borderRadius = `${Math.max(0, targetCorners.topStart).toFixed(1)}px ${Math.max(0, targetCorners.topEnd).toFixed(1)}px ${Math.max(0, targetCorners.bottomEnd).toFixed(1)}px ${Math.max(0, targetCorners.bottomStart).toFixed(1)}px`;
+  const scaleX = pressed ? 1.04 : selected ? 1.01 : 1;
 
   return (
     <button
@@ -772,7 +839,15 @@ const ConnectedSegmentButton: React.FC<{
         whiteSpace: 'nowrap',
         cursor: 'pointer',
         zIndex: selected ? 2 : 1,
-        transition: 'background-color 240ms ease, color 240ms ease, border-color 240ms ease',
+        transition: designSystemFlipped
+          ? 'none'
+          : [
+              'background-color 240ms ease',
+              'color 240ms ease',
+              'border-color 240ms ease',
+              `border-radius ${SPRING_LESS_SPRINGY_TRANSITION}`,
+              `transform ${SPRING_SPRINGY_TRANSITION}`,
+            ].join(', '),
       }}
     >
       {icon && <span style={{ display: 'inline-flex' }}>{icon}</span>}
@@ -804,11 +879,16 @@ export const ExpressiveSwitch: React.FC<{
   onChange: (next: boolean) => void;
   disabled?: boolean;
 }> = ({ checked, onChange, disabled = false }) => {
-  const { tokens } = useM3Theme();
+  const { tokens, isMaterialYou } = useM3Theme();
   const [pressed, setPressed] = useState(false);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
 
-  const thumbSize = useSpringValue(pressed ? 26 : checked ? 24 : 16, M3_SPRINGS.apertureFocus);
-  const thumbX = useSpringValue(checked ? 22 : 4, M3_SPRINGS.apertureFocus);
+  const thumbSize = pressed ? 26 : checked ? 24 : 16;
+  const thumbX = checked ? 22 : 4;
 
   return (
     <button
@@ -841,17 +921,24 @@ export const ExpressiveSwitch: React.FC<{
         style={{
           position: 'absolute',
           top: '50%',
-          left: thumbX,
+          left: 0,
           width: thumbSize,
           height: thumbSize,
-          transform: 'translateY(-50%)',
+          transform: `translate3d(${thumbX}px, -50%, 0)`,
           borderRadius: 999,
           backgroundColor: checked ? tokens.onPrimary : tokens.outline,
           color: checked ? tokens.primary : tokens.surfaceContainerHighest,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          transition: 'background-color 220ms ease',
+          transition: designSystemFlipped
+            ? 'none'
+            : [
+                'background-color 220ms ease',
+                `transform ${SPRING_APERTURE_FOCUS_TRANSITION}`,
+                `width ${SPRING_APERTURE_FOCUS_TRANSITION}`,
+                `height ${SPRING_APERTURE_FOCUS_TRANSITION}`,
+              ].join(', '),
         }}
       >
         {checked ? (
@@ -880,10 +967,15 @@ export const MainSwitchPillCard: React.FC<{
   onChange: (next: boolean) => void;
   icon?: React.ReactNode;
 }> = ({ title, subtitle, checked, onChange, icon }) => {
-  const { tokens } = useM3Theme();
+  const { tokens, isMaterialYou } = useM3Theme();
   const [pressed, setPressed] = useState(false);
-  const scale = useSpringValue(pressed ? 0.98 : 1, M3_SPRINGS.apertureFocus);
-  const radius = useSpringValue(pressed ? 24 : 48, M3_SPRINGS.lessSpringy);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
+  const scale = pressed ? 0.98 : 1;
+  const radius = pressed ? 24 : 48;
 
   return (
     <div
@@ -912,7 +1004,15 @@ export const MainSwitchPillCard: React.FC<{
         transform: `scale(${scale})`,
         cursor: 'pointer',
         userSelect: 'none',
-        transition: 'background-color 280ms ease, color 280ms ease, border-color 280ms ease',
+        transition: designSystemFlipped
+          ? 'none'
+          : [
+              'background-color 280ms ease',
+              'color 280ms ease',
+              'border-color 280ms ease',
+              `border-radius ${SPRING_LESS_SPRINGY_TRANSITION}`,
+              `transform ${SPRING_APERTURE_FOCUS_TRANSITION}`,
+            ].join(', '),
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
@@ -954,9 +1054,14 @@ export const ApertureThemeSwatch: React.FC<{
   fullWidth = false,
   onClick,
 }) => {
-  const { tokens } = useM3Theme();
+  const { tokens, isMaterialYou } = useM3Theme();
   const [pressed, setPressed] = useState(false);
-  const scale = useSpringValue(pressed ? 0.94 : 1, M3_SPRINGS.springy);
+  const prevIsMaterialYouRef = useRef(isMaterialYou);
+  const designSystemFlipped = prevIsMaterialYouRef.current !== isMaterialYou;
+  useEffect(() => {
+    prevIsMaterialYouRef.current = isMaterialYou;
+  }, [isMaterialYou]);
+  const scale = pressed ? 0.94 : 1;
 
   return (
     <button
@@ -977,6 +1082,7 @@ export const ApertureThemeSwatch: React.FC<{
         color: selected ? tokens.onSecondaryContainer : tokens.onSurface,
         border: `1px solid ${selected ? tokens.primary : 'transparent'}`,
         transform: `scale(${scale})`,
+        transition: designSystemFlipped ? 'none' : `transform ${SPRING_SPRINGY_TRANSITION}`,
         cursor: 'pointer',
         width: fullWidth ? '100%' : 96,
         height: fullWidth ? '100%' : undefined,
@@ -1115,8 +1221,47 @@ export const ExpressiveGradeCompareBar: React.FC<{
   const pVal = personalGrade ?? 0;
   const cVal = classAverage ?? 0;
 
-  const pPercent = useSpringValue(Math.max(0, Math.min(100, (pVal / 10) * 100)), M3_SPRINGS.numberGauge);
-  const cPercent = useSpringValue(Math.max(0, Math.min(100, (cVal / 10) * 100)), M3_SPRINGS.numberGauge);
+  const pTarget = Math.max(0, Math.min(100, (pVal / 10) * 100));
+  const cTarget = Math.max(0, Math.min(100, (cVal / 10) * 100));
+
+  const pBarRef = useRef<HTMLDivElement>(null);
+  const cBarRef = useRef<HTMLDivElement>(null);
+  const pCurrentRef = useRef<number>(pTarget);
+  const cCurrentRef = useRef<number>(cTarget);
+  const pHandleRef = useRef<object>({});
+  const cHandleRef = useRef<object>({});
+
+  useEffect(() => {
+    const el = pBarRef.current;
+    if (!el) return;
+    return animateSpringImperative(
+      pHandleRef.current,
+      pCurrentRef.current,
+      pTarget,
+      M3_SPRINGS.numberGauge,
+      (val) => {
+        const clamped = Math.max(0, Math.min(100, val));
+        pCurrentRef.current = clamped;
+        el.style.transform = `scaleX(${(clamped / 100).toFixed(4)})`;
+      }
+    );
+  }, [pTarget]);
+
+  useEffect(() => {
+    const el = cBarRef.current;
+    if (!el) return;
+    return animateSpringImperative(
+      cHandleRef.current,
+      cCurrentRef.current,
+      cTarget,
+      M3_SPRINGS.numberGauge,
+      (val) => {
+        const clamped = Math.max(0, Math.min(100, val));
+        cCurrentRef.current = clamped;
+        el.style.transform = `scaleX(${(clamped / 100).toFixed(4)})`;
+      }
+    );
+  }, [cTarget]);
 
   const barColor =
     personalGrade === null
@@ -1165,11 +1310,14 @@ export const ExpressiveGradeCompareBar: React.FC<{
             }}
           />
           <div
+            ref={pBarRef}
             style={{
-              width: `${pPercent.toFixed(1)}%`,
+              width: '100%',
               height: '100%',
               borderRadius: 999,
               backgroundColor: barColor,
+              transformOrigin: 'left center',
+              transform: `scaleX(${(pCurrentRef.current / 100).toFixed(4)})`,
             }}
           />
         </div>
@@ -1200,12 +1348,15 @@ export const ExpressiveGradeCompareBar: React.FC<{
           }}
         >
           <div
+            ref={cBarRef}
             style={{
-              width: `${cPercent.toFixed(1)}%`,
+              width: '100%',
               height: '100%',
               borderRadius: 999,
               backgroundColor: tokens.secondary,
               opacity: 0.78,
+              transformOrigin: 'left center',
+              transform: `scaleX(${(cCurrentRef.current / 100).toFixed(4)})`,
             }}
           />
         </div>

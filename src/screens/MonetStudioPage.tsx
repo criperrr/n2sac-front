@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -18,7 +18,6 @@ import {
   MONET_SCHEME_OPTIONS,
   generateCompletelyRandomMonetSeed,
   normalizeHexColor,
-  previewSwatchForSeed,
   type MonetSchemeStyle,
 } from '../theme/materialYou';
 import {
@@ -110,9 +109,13 @@ const QUICK_HUE_SWATCHES = [
   { hex: '#F43F5E', label: 'Cereja' },
 ];
 
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
 export const MonetStudioPage: React.FC<{
   onClose: () => void;
-}> = ({ onClose }) => {
+  onExitStart?: () => void;
+}> = ({ onClose, onExitStart }) => {
   const { settings, tokens, effectiveSeedHex, effectiveIsDark, effectiveIsAmoled, updateSettings } =
     useM3Theme();
 
@@ -136,9 +139,49 @@ export const MonetStudioPage: React.FC<{
     settings.monetHarmonizeGrades ?? true
   );
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedMounted, setAdvancedMounted] = useState(false);
+  const [advancedAnimOpen, setAdvancedAnimOpen] = useState(false);
+  const [cardsReady, setCardsReady] = useState(false);
+
+  // Stage heavy below-the-fold cards (image dropzone / swatch grid / 9 harmony schemes / advanced
+  // sliders) until after the PushedPage slide-in settles so entrance stays 60 FPS with 1 animation.
+  useEffect(() => {
+    const reveal = () => startTransition(() => setCardsReady(true));
+    const timer = window.setTimeout(reveal, 240);
+    window.addEventListener('scroll', reveal, { passive: true, capture: true, once: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('scroll', reveal, { capture: true });
+    };
+  }, []);
+
+  useEffect(() => {
+    if (advancedOpen) {
+      setAdvancedMounted(true);
+      if (isLowEndDevice()) {
+        setAdvancedAnimOpen(true);
+        return;
+      }
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setAdvancedAnimOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setAdvancedAnimOpen(false);
+    if (isLowEndDevice()) {
+      setAdvancedMounted(false);
+    }
+  }, [advancedOpen]);
 
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [extractedSeeds, setExtractedSeeds] = useState<string[]>([]);
+  const [extractedSwatches, setExtractedSwatches] = useState<
+    Record<string, { primary: string; secondary: string; tertiary: string }>
+  >({});
   const [extracting, setExtracting] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -158,6 +201,26 @@ export const MonetStudioPage: React.FC<{
   const dropzoneRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<(() => void) | null>(null);
   const calcSeqRef = useRef(0);
+  const imagePreviewUrlRef = useRef<string | null>(null);
+
+  const replaceImagePreviewUrl = (nextUrl: string | null) => {
+    const prev = imagePreviewUrlRef.current;
+    if (prev && prev !== nextUrl && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev);
+    }
+    imagePreviewUrlRef.current = nextUrl;
+    setImagePreviewUrl(nextUrl);
+  };
+
+  useEffect(() => {
+    return () => {
+      const cur = imagePreviewUrlRef.current;
+      if (cur && cur.startsWith('blob:')) {
+        URL.revokeObjectURL(cur);
+      }
+      imagePreviewUrlRef.current = null;
+    };
+  }, []);
 
   const triggerShimmerPulse = () => {
     setPulseKey((k) => k + 1);
@@ -208,6 +271,7 @@ export const MonetStudioPage: React.FC<{
           harmonizeGrades: resolvedHarmonize,
         },
         includeSchemePreviews: true,
+        extractedSeeds: extractedSeeds.length > 0 ? extractedSeeds : undefined,
       });
 
       if (seq !== calcSeqRef.current) return;
@@ -246,6 +310,7 @@ export const MonetStudioPage: React.FC<{
         if (next.monetToneShift !== undefined) setToneShift(next.monetToneShift);
         if (next.monetHarmonizeGrades !== undefined) setHarmonizeGrades(next.monetHarmonizeGrades);
         if (workerResult.previews) setSchemePreviews(workerResult.previews);
+        if (workerResult.extractedSwatches) setExtractedSwatches(workerResult.extractedSwatches);
         setLoadingSection(null);
 
         updateSettings({
@@ -283,13 +348,25 @@ export const MonetStudioPage: React.FC<{
     setExtracting(true);
     const startedAt = Date.now();
     try {
-      const result = await extractMonetImageOffThread(file);
+      const result = await extractMonetImageOffThread(file, {
+        style: draftStyle,
+        isDark: effectiveIsDark,
+        advanced: {
+          chromaScale,
+          hueShift,
+          toneShift,
+          harmonizeGrades,
+        },
+      });
       const elapsed = Date.now() - startedAt;
       if (elapsed < 420) {
         await new Promise((r) => setTimeout(r, 420 - elapsed));
       }
-      setImagePreviewUrl(result.previewUrl);
+      replaceImagePreviewUrl(result.previewUrl);
       setExtractedSeeds(result.seeds);
+      if (result.extractedSwatches) {
+        setExtractedSwatches(result.extractedSwatches);
+      }
       await applyLiveWholeApp({ seedHex: result.primarySeed }, 'palette', dropzoneRef.current, true);
       trackFeatureUsage('monet_image_extract');
     } catch (err) {
@@ -306,27 +383,87 @@ export const MonetStudioPage: React.FC<{
 
   const handleRandomizeEverything = async (origin?: CircularOrigin) => {
     if (loadingSection === 'bar') return;
+    const seq = ++calcSeqRef.current;
     setLoadingSection('bar');
+    const startedAt = Date.now();
     try {
-      const next = await generateFullRandomMonetOffThread(draftStyle);
-      await applyLiveWholeApp(
-        {
-          seedHex: next.seedHex,
-          paletteStyle: next.paletteStyle,
-          monetChromaScale: next.monetChromaScale,
-          monetHueShift: next.monetHueShift,
-          monetToneShift: next.monetToneShift,
-          contrastLevel: next.contrastLevel,
-          monetHarmonizeGrades: next.monetHarmonizeGrades,
-        },
-        'bar',
-        origin,
-        true
-      );
+      const next = await generateFullRandomMonetOffThread(draftStyle, {
+        isDark: effectiveIsDark,
+        isAmoled: effectiveIsAmoled,
+        includeSchemePreviews: true,
+        extractedSeeds: extractedSeeds.length > 0 ? extractedSeeds : undefined,
+      });
+
+      if (seq !== calcSeqRef.current) return;
+
+      if (next.tokens) {
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < 260) {
+          await new Promise((r) => setTimeout(r, 260 - elapsed));
+        }
+        if (seq !== calcSeqRef.current) return;
+
+        const cacheKey = buildM3TokenCacheKey(
+          next.seedHex,
+          effectiveIsDark,
+          effectiveIsAmoled,
+          next.contrastLevel,
+          next.paletteStyle,
+          next.monetChromaScale,
+          next.monetHueShift,
+          next.monetToneShift,
+          next.monetHarmonizeGrades
+        );
+        primePrecomputedM3Tokens(cacheKey, next.tokens);
+
+        const resolvedTokens = next.tokens;
+        runCircularThemeTransition(origin, () => {
+          applyM3TokensToRoot(resolvedTokens);
+          setDraftSeed(next.seedHex);
+          setDraftStyle(next.paletteStyle);
+          setContrastLevel(next.contrastLevel);
+          setChromaScale(next.monetChromaScale);
+          setHueShift(next.monetHueShift);
+          setToneShift(next.monetToneShift);
+          setHarmonizeGrades(next.monetHarmonizeGrades);
+          if (next.previews) setSchemePreviews(next.previews);
+          if (next.extractedSwatches) setExtractedSwatches(next.extractedSwatches);
+          setLoadingSection(null);
+
+          updateSettings({
+            designSystem: 'material-you',
+            presetId: CUSTOM_MONET_PRESET_ID,
+            seedHex: next.seedHex,
+            paletteStyle: next.paletteStyle,
+            contrastLevel: next.contrastLevel,
+            monetChromaScale: next.monetChromaScale,
+            monetHueShift: next.monetHueShift,
+            monetToneShift: next.monetToneShift,
+            monetHarmonizeGrades: next.monetHarmonizeGrades,
+            autoCourseSeed: false,
+            useSystemDynamicColor: false,
+          });
+        });
+      } else {
+        await applyLiveWholeApp(
+          {
+            seedHex: next.seedHex,
+            paletteStyle: next.paletteStyle,
+            monetChromaScale: next.monetChromaScale,
+            monetHueShift: next.monetHueShift,
+            monetToneShift: next.monetToneShift,
+            contrastLevel: next.contrastLevel,
+            monetHarmonizeGrades: next.monetHarmonizeGrades,
+          },
+          'bar',
+          origin,
+          true
+        );
+      }
       triggerShimmerPulse();
       trackFeatureUsage('monet_shuffle_all');
     } catch {
-      setLoadingSection(null);
+      if (seq === calcSeqRef.current) setLoadingSection(null);
     }
   };
 
@@ -372,6 +509,11 @@ export const MonetStudioPage: React.FC<{
 
   const handleApplyAndClose = (_origin?: CircularOrigin) => {
     committedRef.current = true;
+    const currentSwatch = {
+      primary: tokens.primary,
+      secondary: tokens.secondary,
+      tertiary: tokens.tertiary,
+    };
     const saved = addOrBumpSavedMonetPreset({
       seedHex: draftSeed,
       paletteStyle: draftStyle,
@@ -380,6 +522,7 @@ export const MonetStudioPage: React.FC<{
       monetHueShift: hueShift,
       monetToneShift: toneShift,
       monetHarmonizeGrades: harmonizeGrades,
+      ...(effectiveIsDark ? { previewDark: currentSwatch } : { previewLight: currentSwatch }),
     });
     updateSettings({
       designSystem: 'material-you',
@@ -397,11 +540,13 @@ export const MonetStudioPage: React.FC<{
     trackFeatureUsage('monet_apply_theme');
     setApplied(true);
     window.setTimeout(() => {
+      onExitStart?.();
       closeRef.current?.();
     }, 360);
   };
 
   const handleBeforeClose = () => {
+    onExitStart?.();
     if (!committedRef.current) {
       updateSettings(initialSettingsRef.current);
     }
@@ -418,18 +563,36 @@ export const MonetStudioPage: React.FC<{
     [chromaScale, hueShift, toneShift, harmonizeGrades]
   );
 
-  // Compute initial 9 scheme swatch previews once on mount in the Web Worker;
-  // subsequent updates receive precomputed previews directly from applyLiveWholeApp.
+  // Compute initial 9 scheme swatch previews in the Web Worker AFTER the PushedPage entrance
+  // animation settles so worker replies never trigger a re-render mid-slide.
   useEffect(() => {
+    if (!cardsReady) return;
     let cancelled = false;
-    void computeSchemePreviewsOffThread(draftSeed, effectiveIsDark, advancedParams).then((map) => {
-      if (!cancelled) setSchemePreviews(map);
-    });
+    if (extractedSeeds.length > 0) {
+      void generateM3TokensOffThread({
+        seedHex: draftSeed,
+        isDark: effectiveIsDark,
+        isAmoled: effectiveIsAmoled,
+        contrastLevel,
+        style: draftStyle,
+        advanced: advancedParams,
+        includeSchemePreviews: true,
+        extractedSeeds,
+      }).then((res) => {
+        if (cancelled) return;
+        if (res.previews) setSchemePreviews(res.previews);
+        if (res.extractedSwatches) setExtractedSwatches(res.extractedSwatches);
+      });
+    } else {
+      void computeSchemePreviewsOffThread(draftSeed, effectiveIsDark, advancedParams).then((map) => {
+        if (!cancelled) setSchemePreviews(map);
+      });
+    }
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveIsDark]);
+  }, [cardsReady, effectiveIsDark]);
 
   const hasCustomAdvanced =
     contrastLevel !== 0 ||
@@ -477,7 +640,7 @@ export const MonetStudioPage: React.FC<{
         />
 
         {/* Studio Hero Heading */}
-        <div className="dev-list-item-in" style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
           <IconShapeContainer
             size={50}
             active
@@ -514,7 +677,6 @@ export const MonetStudioPage: React.FC<{
 
         {/* LIVE PREVIEW STAGE */}
         <div
-          className="dev-list-item-in"
           style={{
             position: 'relative',
             borderRadius: 28,
@@ -525,7 +687,9 @@ export const MonetStudioPage: React.FC<{
             overflow: 'hidden',
           }}
         >
-          <ShimmerVeil active={extracting || loadingSection !== null} tile radius={28} />
+          {(extracting || loadingSection !== null) && (
+            <ShimmerVeil active={true} tile radius={28} />
+          )}
 
           <div
             style={{
@@ -576,7 +740,7 @@ export const MonetStudioPage: React.FC<{
               </div>
               <span
                 key={`grade-${pulseKey}`}
-                className="dev-reaction-bounce"
+                className={pulseKey > 0 ? 'dev-reaction-bounce' : undefined}
                 style={{
                   padding: '6px 12px',
                   borderRadius: 14,
@@ -660,9 +824,9 @@ export const MonetStudioPage: React.FC<{
             {tokenChips.map((chip, idx) => (
               <div
                 key={`${chip.label}-${pulseKey}`}
-                className="dev-list-item-in"
+                className={pulseKey > 0 ? 'dev-list-item-in' : undefined}
                 style={{
-                  animationDelay: `${idx * 24}ms`,
+                  ...(pulseKey > 0 ? { animationDelay: `${idx * 24}ms` } : {}),
                   padding: '6px 8px',
                   borderRadius: 12,
                   backgroundColor: chip.bg,
@@ -681,7 +845,10 @@ export const MonetStudioPage: React.FC<{
         {/* MODE SWITCHER: IMAGE vs COLOR */}
         <EnhancedConnectedButtonGroup<StudioTab>
           value={tab}
-          onChange={(next) => setTab(next)}
+          onChange={(next) => {
+            setCardsReady(true);
+            setTab(next);
+          }}
           options={[
             { value: 'image', label: 'Extrair de Imagem', icon: <ImagePlus size={15} /> },
             { value: 'color', label: 'Cor & Variações', icon: <Palette size={15} /> },
@@ -689,10 +856,11 @@ export const MonetStudioPage: React.FC<{
         />
 
         {/* TIGHTLY GROUPED SEGMENTED CARDS (gap: 4px, matching Configurações) */}
+        {cardsReady ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           {/* CARD 1: IMAGE EXTRACTOR OR COLOR BASE PICKER */}
           {tab === 'image' ? (
-            <ExpressiveSegmentedCard index={0} total={3} style={{ padding: '18px 18px' }}>
+            <ExpressiveSegmentedCard index={0} total={3} style={{ padding: '18px 18px', animation: 'none' }}>
               <MonetBusySurface busy={loadingSection === 'palette'}>
               <div style={{ marginBottom: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: '0.96rem' }}>
@@ -799,7 +967,7 @@ export const MonetStudioPage: React.FC<{
                   </div>
                 )}
 
-                <ShimmerVeil active={extracting} tile radius={20} />
+                {extracting && <ShimmerVeil active={true} tile radius={20} />}
 
                 {extracting && (
                   <div
@@ -855,7 +1023,11 @@ export const MonetStudioPage: React.FC<{
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
                     {extractedSeeds.map((hex, i) => {
-                      const sw = previewSwatchForSeed(hex, draftStyle, effectiveIsDark, advancedParams);
+                      const sw = extractedSwatches[hex] ?? {
+                        primary: hex,
+                        secondary: hex,
+                        tertiary: hex,
+                      };
                       const isSelected = draftSeed.toUpperCase() === hex.toUpperCase();
                       return (
                         <div
@@ -885,7 +1057,7 @@ export const MonetStudioPage: React.FC<{
               </MonetBusySurface>
             </ExpressiveSegmentedCard>
           ) : (
-            <ExpressiveSegmentedCard index={0} total={3} style={{ padding: '18px 18px' }}>
+            <ExpressiveSegmentedCard index={0} total={3} style={{ padding: '18px 18px', animation: 'none' }}>
               <MonetBusySurface busy={loadingSection === 'palette'}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
                 <div>
@@ -929,10 +1101,10 @@ export const MonetStudioPage: React.FC<{
                       type="button"
                       title={sw.label}
                       aria-label={sw.label}
-                      className="dev-pill-press dev-reaction-bounce"
+                      className={swatchGenKey > 0 ? 'dev-pill-press dev-reaction-bounce' : 'dev-pill-press'}
                       onClick={(e) => handlePickBaseColor(sw.hex, e.currentTarget, true)}
                       style={{
-                        animationDelay: `${idx * 24}ms`,
+                        ...(swatchGenKey > 0 ? { animationDelay: `${idx * 24}ms` } : {}),
                         width: 38,
                         height: 38,
                         borderRadius: 999,
@@ -979,7 +1151,16 @@ export const MonetStudioPage: React.FC<{
           )}
 
           {/* CARD 2: MONET HARMONY ALGORITHMS (ALL 9 AOSP SCHEMES) */}
-          <ExpressiveSegmentedCard index={1} total={3} style={{ padding: '18px 18px' }}>
+          <ExpressiveSegmentedCard
+            index={1}
+            total={3}
+            style={{
+              padding: '18px 18px',
+              animation: 'none',
+              contentVisibility: 'auto',
+              containIntrinsicSize: 'auto 300px',
+            }}
+          >
             <MonetBusySurface busy={loadingSection === 'harmony'}>
             <div style={{ marginBottom: 12 }}>
               <div style={{ fontWeight: 800, fontSize: '0.96rem' }}>
@@ -1066,7 +1247,16 @@ export const MonetStudioPage: React.FC<{
           </ExpressiveSegmentedCard>
 
           {/* CARD 3: ADVANCED MONET ENGINE PARAMETERS */}
-          <ExpressiveSegmentedCard index={2} total={3} style={{ padding: '16px 18px' }}>
+          <ExpressiveSegmentedCard
+            index={2}
+            total={3}
+            style={{
+              padding: '16px 18px',
+              animation: 'none',
+              contentVisibility: 'auto',
+              containIntrinsicSize: 'auto 78px',
+            }}
+          >
             <MonetBusySurface busy={loadingSection === 'advanced'}>
             <button
               type="button"
@@ -1134,7 +1324,16 @@ export const MonetStudioPage: React.FC<{
               />
             </button>
 
-            <div data-no-size-morph className={`nsac-collapse${advancedOpen ? ' is-open' : ''}`}>
+            {advancedMounted && (
+            <div
+              data-no-size-morph
+              className={`nsac-collapse${advancedAnimOpen ? ' is-open' : ''}`}
+              onTransitionEnd={(e) => {
+                if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !advancedOpen) {
+                  setAdvancedMounted(false);
+                }
+              }}
+            >
               <div className="nsac-collapse-inner">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 14 }}>
                   {/* 1. Contrast Level */}
@@ -1293,9 +1492,13 @@ export const MonetStudioPage: React.FC<{
                 </div>
               </div>
             </div>
+            )}
             </MonetBusySurface>
           </ExpressiveSegmentedCard>
         </div>
+        ) : (
+          <div style={{ minHeight: 540 }} aria-hidden="true" />
+        )}
 
         {/* STICKY ACTION BAR */}
         <div

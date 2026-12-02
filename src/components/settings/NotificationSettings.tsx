@@ -433,7 +433,10 @@ export const NotificationSettingsSection: React.FC<NotificationProps> = (props) 
   const sub: React.CSSProperties = { fontSize: '0.8rem', color: tokens.onSurfaceVariant, marginTop: 2, lineHeight: 1.4 };
 
   return (
-    <section style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: isMaterialYou ? 18 : 14 }}>
+    <section
+      className="nsac-settings-deferred-section"
+      style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: isMaterialYou ? 18 : 14 }}
+    >
       <div style={{ fontSize: '0.74rem', fontWeight: 700, color: tokens.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: '0.04em', margin: '0 4px 8px' }}>
         Notificações
       </div>

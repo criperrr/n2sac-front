@@ -1,5 +1,5 @@
 import { describeMessageText } from './chat/giphy';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   Check,
@@ -35,8 +35,296 @@ import { useProfileViewer } from '../profile/ProfileViewer';
 type SocialTab = 'conversations' | 'friends' | 'requests' | 'followers' | 'following' | 'blocked';
 
 const COLLAPSED_LIMIT = 3;
+const INITIAL_TAIL_VISIBLE = 12;
+const TAIL_BATCH_SIZE = 16;
 
-export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
+/**
+ * Lazy-mounted collapsible tail: mounts `tail` rows ONLY when expanded, slices large lists
+ * across rAF frames so expanding 100+ items never causes a LongTask, and unmounts after collapse.
+ */
+function CollapsibleTail<T>({
+  open,
+  items,
+  renderItem,
+}: {
+  open: boolean;
+  items: T[];
+  renderItem: (item: T) => React.ReactNode;
+}) {
+  const [mounted, setMounted] = useState(open);
+  const [animOpen, setAnimOpen] = useState(open);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_TAIL_VISIBLE);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setVisibleCount(INITIAL_TAIL_VISIBLE);
+      if (isLowEndDevice()) {
+        setAnimOpen(true);
+        return;
+      }
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setAnimOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setAnimOpen(false);
+    if (isLowEndDevice()) {
+      setMounted(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !mounted || visibleCount >= items.length) return;
+    const raf = requestAnimationFrame(() => {
+      startTransition(() => {
+        setVisibleCount((n) => Math.min(items.length, n + TAIL_BATCH_SIZE));
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, mounted, visibleCount, items.length]);
+
+  if (!mounted) return null;
+
+  return (
+    <div
+      data-no-size-morph
+      className={`nsac-collapse${animOpen ? ' is-open' : ''}`}
+      onTransitionEnd={(e) => {
+        if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !open) {
+          setMounted(false);
+        }
+      }}
+    >
+      <div className="nsac-collapse-inner">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 8 }}>
+          {items.slice(0, visibleCount).map(renderItem)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const SocialUserRow = React.memo<{
+  user: SocialUserSummary;
+  actions: React.ReactNode;
+  subtitleExtra?: React.ReactNode;
+  isMaterialYou: boolean;
+  surfaceContainer: string;
+  outlineVariant: string;
+  onSurfaceVariant: string;
+  onOpenProfile: (u: SocialUserSummary) => void;
+}>(
+  ({
+    user: u,
+    actions,
+    subtitleExtra,
+    isMaterialYou,
+    surfaceContainer,
+    outlineVariant,
+    onSurfaceVariant,
+    onOpenProfile,
+  }) => {
+    const canOpen = Boolean(u.has_public_profile || u.is_friend);
+    return (
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          padding: '10px 12px',
+          borderRadius: isMaterialYou ? 18 : 12,
+          backgroundColor: surfaceContainer,
+          border: `1px solid ${outlineVariant}`,
+          contentVisibility: 'auto',
+          containIntrinsicSize: 'auto 62px',
+        }}
+      >
+        <div
+          onClick={canOpen ? () => onOpenProfile(u) : undefined}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            minWidth: 0,
+            flex: 1,
+            cursor: canOpen ? 'pointer' : 'default',
+          }}
+        >
+          <ProfileAvatar
+            name={u.display_label}
+            image={u.avatar_url}
+            size={40}
+            profile={{
+              accountId: u.account_id,
+              label: u.display_label,
+              avatarUrl: u.avatar_url,
+              classCode: u.class_code,
+              canOpen,
+            }}
+          />
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              style={{
+                fontWeight: 700,
+                fontSize: '0.9rem',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {u.display_label}
+            </div>
+            <div
+              style={{
+                fontSize: '0.73rem',
+                color: onSurfaceVariant,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {subtitleExtra ?? (
+                <>
+                  {u.class_code}
+                  {u.is_friend ? ' • Amigos' : ''}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>{actions}</div>
+      </div>
+    );
+  }
+);
+
+const SocialConversationRow = React.memo<{
+  conversation: ConversationSummary;
+  isMaterialYou: boolean;
+  primary: string;
+  onPrimary: string;
+  primaryContainer: string;
+  surfaceContainer: string;
+  surfaceContainerHighest: string;
+  outlineVariant: string;
+  onSurface: string;
+  onSurfaceVariant: string;
+  onOpenChat: (c: ConversationSummary) => void;
+}>(
+  ({
+    conversation: c,
+    isMaterialYou,
+    primary,
+    onPrimary,
+    primaryContainer,
+    surfaceContainer,
+    surfaceContainerHighest,
+    outlineVariant,
+    onSurface,
+    onSurfaceVariant,
+    onOpenChat,
+  }) => (
+    <button
+      type="button"
+      onClick={() => onOpenChat(c)}
+      style={{
+        width: '100%',
+        textAlign: 'left',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+        padding: '10px 12px',
+        borderRadius: isMaterialYou ? 18 : 12,
+        backgroundColor: c.unread_count > 0 ? primaryContainer + '33' : surfaceContainer,
+        border: `1px solid ${c.unread_count > 0 ? primary : outlineVariant}`,
+        color: onSurface,
+        cursor: 'pointer',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 64px',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+        <ProfileAvatar name={c.peer.display_label} image={c.peer.avatar_url} size={42} />
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span
+              style={{
+                fontWeight: 700,
+                fontSize: '0.9rem',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {c.peer.display_label}
+            </span>
+            {!c.is_friend && (
+              <span
+                style={{
+                  fontSize: '0.66rem',
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  backgroundColor: surfaceContainerHighest,
+                  color: onSurfaceVariant,
+                }}
+              >
+                Somente leitura
+              </span>
+            )}
+          </div>
+          <div
+            style={{
+              fontSize: '0.76rem',
+              color: onSurfaceVariant,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              marginTop: 2,
+            }}
+          >
+            {c.last_message_preview ? describeMessageText(c.last_message_preview) : 'Toque para iniciar a conversa'}
+          </div>
+        </div>
+      </div>
+
+      {c.unread_count > 0 ? (
+        <span
+          style={{
+            minWidth: 22,
+            height: 22,
+            padding: '0 6px',
+            borderRadius: 999,
+            backgroundColor: primary,
+            color: onPrimary,
+            fontSize: '0.72rem',
+            fontWeight: 800,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          {c.unread_count}
+        </span>
+      ) : (
+        <MessageCircle size={16} color={onSurfaceVariant} style={{ flexShrink: 0 }} />
+      )}
+    </button>
+  )
+);
+
+export const SocialHubCard: React.FC<{ token: string }> = React.memo(({ token }) => {
   const { tokens, isMaterialYou } = useM3Theme();
   const { openProfile, openChat, celebrateFriendship, bumpSocialRevision, showNotice, socialRevision } =
     useProfileViewer();
@@ -45,7 +333,31 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
   const [tab, setTab] = useState<SocialTab>('conversations');
   const [busyId, setBusyId] = useState<number | null>(null);
   const [cardExpanded, setCardExpanded] = useState(false);
+  const [bodyMounted, setBodyMounted] = useState(false);
+  const [bodyOpen, setBodyOpen] = useState(false);
   const [expandedTabs, setExpandedTabs] = useState<Partial<Record<SocialTab, boolean>>>({});
+
+  useEffect(() => {
+    if (cardExpanded) {
+      setBodyMounted(true);
+      if (isLowEndDevice()) {
+        setBodyOpen(true);
+        return;
+      }
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setBodyOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setBodyOpen(false);
+    if (isLowEndDevice()) {
+      setBodyMounted(false);
+    }
+  }, [cardExpanded]);
 
   const convByPeerId = useMemo(() => {
     const map = new Map<number, ConversationSummary>();
@@ -191,185 +503,63 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
     }
   };
 
+  const handleOpenProfile = useCallback(
+    (u: SocialUserSummary) => {
+      openProfile({
+        accountId: u.account_id,
+        label: u.display_label,
+        avatarUrl: u.avatar_url,
+        classCode: u.class_code,
+      });
+    },
+    [openProfile]
+  );
+
+  const handleOpenConversation = useCallback(
+    (c: ConversationSummary) => {
+      openChat({
+        accountId: c.peer.account_id,
+        label: c.peer.display_label,
+        avatarUrl: c.peer.avatar_url,
+        classCode: c.peer.class_code,
+      });
+    },
+    [openChat]
+  );
+
   const renderUserRow = (
     u: SocialUserSummary,
     actions: React.ReactNode,
     subtitleExtra?: React.ReactNode
   ) => (
-    <div
+    <SocialUserRow
       key={u.account_id}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        padding: '10px 12px',
-        borderRadius: isMaterialYou ? 18 : 12,
-        backgroundColor: tokens.surfaceContainer,
-        border: `1px solid ${tokens.outlineVariant}`,
-      }}
-    >
-      <div
-        onClick={() => {
-          if (u.has_public_profile || u.is_friend) {
-            openProfile({
-              accountId: u.account_id,
-              label: u.display_label,
-              avatarUrl: u.avatar_url,
-              classCode: u.class_code,
-            });
-          }
-        }}
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          minWidth: 0,
-          flex: 1,
-          cursor: u.has_public_profile || u.is_friend ? 'pointer' : 'default',
-        }}
-      >
-        <ProfileAvatar
-          name={u.display_label}
-          image={u.avatar_url}
-          size={40}
-          profile={{
-            accountId: u.account_id,
-            label: u.display_label,
-            avatarUrl: u.avatar_url,
-            classCode: u.class_code,
-            canOpen: u.has_public_profile || u.is_friend,
-          }}
-        />
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div
-            style={{
-              fontWeight: 700,
-              fontSize: '0.9rem',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {u.display_label}
-          </div>
-          <div
-            style={{
-              fontSize: '0.73rem',
-              color: tokens.onSurfaceVariant,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {subtitleExtra ?? (
-              <>
-                {u.class_code}
-                {u.is_friend ? ' • Amigos' : ''}
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>{actions}</div>
-    </div>
+      user={u}
+      actions={actions}
+      subtitleExtra={subtitleExtra}
+      isMaterialYou={isMaterialYou}
+      surfaceContainer={tokens.surfaceContainer}
+      outlineVariant={tokens.outlineVariant}
+      onSurfaceVariant={tokens.onSurfaceVariant}
+      onOpenProfile={handleOpenProfile}
+    />
   );
 
   const renderConversationRow = (c: ConversationSummary) => (
-    <button
+    <SocialConversationRow
       key={c.peer.account_id}
-      type="button"
-      onClick={() =>
-        openChat({
-          accountId: c.peer.account_id,
-          label: c.peer.display_label,
-          avatarUrl: c.peer.avatar_url,
-          classCode: c.peer.class_code,
-        })
-      }
-      style={{
-        width: '100%',
-        textAlign: 'left',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        padding: '10px 12px',
-        borderRadius: isMaterialYou ? 18 : 12,
-        backgroundColor: c.unread_count > 0 ? tokens.primaryContainer + '33' : tokens.surfaceContainer,
-        border: `1px solid ${c.unread_count > 0 ? tokens.primary : tokens.outlineVariant}`,
-        color: tokens.onSurface,
-        cursor: 'pointer',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-        <ProfileAvatar name={c.peer.display_label} image={c.peer.avatar_url} size={42} />
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span
-              style={{
-                fontWeight: 700,
-                fontSize: '0.9rem',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {c.peer.display_label}
-            </span>
-            {!c.is_friend && (
-              <span
-                style={{
-                  fontSize: '0.66rem',
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  backgroundColor: tokens.surfaceContainerHighest,
-                  color: tokens.onSurfaceVariant,
-                }}
-              >
-                Somente leitura
-              </span>
-            )}
-          </div>
-          <div
-            style={{
-              fontSize: '0.76rem',
-              color: tokens.onSurfaceVariant,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              marginTop: 2,
-            }}
-          >
-            {c.last_message_preview ? describeMessageText(c.last_message_preview) : 'Toque para iniciar a conversa'}
-          </div>
-        </div>
-      </div>
-
-      {c.unread_count > 0 ? (
-        <span
-          style={{
-            minWidth: 22,
-            height: 22,
-            padding: '0 6px',
-            borderRadius: 999,
-            backgroundColor: tokens.primary,
-            color: tokens.onPrimary,
-            fontSize: '0.72rem',
-            fontWeight: 800,
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
-        >
-          {c.unread_count}
-        </span>
-      ) : (
-        <MessageCircle size={16} color={tokens.onSurfaceVariant} style={{ flexShrink: 0 }} />
-      )}
-    </button>
+      conversation={c}
+      isMaterialYou={isMaterialYou}
+      primary={tokens.primary}
+      onPrimary={tokens.onPrimary}
+      primaryContainer={tokens.primaryContainer}
+      surfaceContainer={tokens.surfaceContainer}
+      surfaceContainerHighest={tokens.surfaceContainerHighest}
+      outlineVariant={tokens.outlineVariant}
+      onSurface={tokens.onSurface}
+      onSurfaceVariant={tokens.onSurfaceVariant}
+      onOpenChat={handleOpenConversation}
+    />
   );
 
   const emptyState = (text: string) => (
@@ -401,13 +591,7 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
         {head.map(renderItem)}
         {tail.length > 0 && (
           <>
-            <div data-no-size-morph className={`nsac-collapse${isExpanded ? ' is-open' : ''}`}>
-              <div className="nsac-collapse-inner">
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 8 }}>
-                  {tail.map(renderItem)}
-                </div>
-              </div>
-            </div>
+            <CollapsibleTail open={isExpanded} items={tail} renderItem={renderItem} />
             <button
               type="button"
               className="dev-pill-press"
@@ -450,7 +634,15 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
   const pendingCount = overview?.pending_requests_count ?? 0;
 
   return (
-    <ExpressiveSegmentedCard index={0} total={1} style={{ padding: '16px 18px' }}>
+    <ExpressiveSegmentedCard
+      index={0}
+      total={1}
+      style={{
+        padding: '16px 18px',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 74px',
+      }}
+    >
       <button
         type="button"
         aria-expanded={cardExpanded}
@@ -533,7 +725,16 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
         />
       </button>
 
-      <div data-no-size-morph className={`nsac-collapse${cardExpanded ? ' is-open' : ''}`}>
+      {bodyMounted && (
+      <div
+        data-no-size-morph
+        className={`nsac-collapse${bodyOpen ? ' is-open' : ''}`}
+        onTransitionEnd={(e) => {
+          if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !cardExpanded) {
+            setBodyMounted(false);
+          }
+        }}
+      >
         <div className="nsac-collapse-inner">
           <div style={{ paddingTop: 14 }}>
       <div style={{ marginBottom: 12 }}>
@@ -807,6 +1008,7 @@ export const SocialHubCard: React.FC<{ token: string }> = ({ token }) => {
           </div>
         </div>
       </div>
+      )}
     </ExpressiveSegmentedCard>
   );
-};
+});

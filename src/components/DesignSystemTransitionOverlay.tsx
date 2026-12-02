@@ -25,9 +25,9 @@ export const DesignSystemTransitionOverlay: React.FC<{
       return;
     }
     setStep(0);
-    const t1 = window.setTimeout(() => setStep(1), 260);
-    const t2 = window.setTimeout(() => setStep(2), 540);
-    const t3 = window.setTimeout(() => setStep(3), 820);
+    const t1 = window.setTimeout(() => setStep(1), 250);
+    const t2 = window.setTimeout(() => setStep(2), 500);
+    const t3 = window.setTimeout(() => setStep(3), 860);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
@@ -38,6 +38,11 @@ export const DesignSystemTransitionOverlay: React.FC<{
   if (!targetMode || !phase || typeof document === 'undefined') return null;
 
   const isToMaterialYou = targetMode === 'material-you';
+  const shapeCrossfadeStyle: React.CSSProperties = {
+    transformOrigin: '50px 50px',
+    transition:
+      'opacity 220ms cubic-bezier(0.2, 0, 0, 1), transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+  };
 
   const overlay = isToMaterialYou ? (
     <div
@@ -74,7 +79,7 @@ export const DesignSystemTransitionOverlay: React.FC<{
         }}
       />
 
-      {/* Morphing AOSP M3 Geometric Container (Cookie6 -> Clover -> Squircle) */}
+      {/* Morphing AOSP M3 Geometric Container (Cookie6 -> Clover -> Squircle crossfade) */}
       <div className="aosp-morph-stage">
         <svg
           width="124"
@@ -82,33 +87,48 @@ export const DesignSystemTransitionOverlay: React.FC<{
           viewBox="0 0 100 100"
           className="aosp-morph-svg"
         >
-          {step === 0 && (
-            <path
-              d="M50 4 C58 4, 62 12, 70 14 C78 16, 86 14, 90 22 C94 30, 88 38, 88 50 C88 62, 94 70, 90 78 C86 86, 78 84, 70 86 C62 88, 58 96, 50 96 C42 96, 38 88, 30 86 C22 84, 14 86, 10 78 C6 70, 12 62, 12 50 C12 38, 6 30, 10 22 C14 14, 22 16, 30 14 C38 12, 42 4, 50 4 Z"
-              fill={tokens.primaryContainer}
-              stroke={tokens.primary}
-              strokeWidth="2.5"
-            />
-          )}
-          {step === 1 && (
-            <path
-              d="M50 10 C64 4, 78 14, 82 28 C96 32, 96 68, 82 72 C78 86, 64 96, 50 90 C36 96, 22 86, 18 72 C4 68, 4 32, 18 28 C22 14, 36 4, 50 10 Z"
-              fill={tokens.secondaryContainer}
-              stroke={tokens.primary}
-              strokeWidth="2.5"
-            />
-          )}
-          {step >= 2 && (
-            <path
-              d="M50 6 C80 6, 94 20, 94 50 C94 80, 80 94, 50 94 C20 94, 6 80, 6 50 C6 20, 20 6, 50 6 Z"
-              fill={tokens.primary}
-            />
-          )}
+          <path
+            d="M50 4 C58 4, 62 12, 70 14 C78 16, 86 14, 90 22 C94 30, 88 38, 88 50 C88 62, 94 70, 90 78 C86 86, 78 84, 70 86 C62 88, 58 96, 50 96 C42 96, 38 88, 30 86 C22 84, 14 86, 10 78 C6 70, 12 62, 12 50 C12 38, 6 30, 10 22 C14 14, 22 16, 30 14 C38 12, 42 4, 50 4 Z"
+            fill={tokens.primaryContainer}
+            stroke={tokens.primary}
+            strokeWidth="2.5"
+            style={{
+              ...shapeCrossfadeStyle,
+              opacity: step === 0 ? 1 : 0,
+              transform: step === 0 ? 'scale(1) rotate(0deg)' : 'scale(0.86) rotate(12deg)',
+            }}
+          />
+          <path
+            d="M50 10 C64 4, 78 14, 82 28 C96 32, 96 68, 82 72 C78 86, 64 96, 50 90 C36 96, 22 86, 18 72 C4 68, 4 32, 18 28 C22 14, 36 4, 50 10 Z"
+            fill={tokens.secondaryContainer}
+            stroke={tokens.primary}
+            strokeWidth="2.5"
+            style={{
+              ...shapeCrossfadeStyle,
+              opacity: step === 1 ? 1 : 0,
+              transform:
+                step === 1
+                  ? 'scale(1) rotate(0deg)'
+                  : step < 1
+                    ? 'scale(0.86) rotate(-12deg)'
+                    : 'scale(1.06) rotate(12deg)',
+            }}
+          />
+          <path
+            d="M50 6 C80 6, 94 20, 94 50 C94 80, 80 94, 50 94 C20 94, 6 80, 6 50 C6 20, 20 6, 50 6 Z"
+            fill={tokens.primary}
+            style={{
+              ...shapeCrossfadeStyle,
+              opacity: step >= 2 ? 1 : 0,
+              transform: step >= 2 ? 'scale(1) rotate(0deg)' : 'scale(0.86) rotate(-10deg)',
+            }}
+          />
         </svg>
         <div
           className="aosp-center-glyph"
           style={{
             color: step >= 2 ? tokens.onPrimary : tokens.onPrimaryContainer,
+            transition: 'color 220ms cubic-bezier(0.2, 0, 0, 1)',
           }}
         >
           n²
@@ -176,8 +196,8 @@ export const DesignSystemTransitionOverlay: React.FC<{
         position: 'fixed',
         inset: 0,
         zIndex: 99999,
-        backgroundColor: '#0D0D0D',
-        color: '#F5F5F5',
+        backgroundColor: tokens.background,
+        color: tokens.onBackground,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
@@ -198,7 +218,7 @@ export const DesignSystemTransitionOverlay: React.FC<{
             cy="60"
             r="52"
             fill="none"
-            stroke="#262626"
+            stroke={tokens.outlineVariant}
             strokeWidth="1"
           />
           {/* 6 Geometric Petals / Blades converging to center */}
@@ -211,10 +231,11 @@ export const DesignSystemTransitionOverlay: React.FC<{
                 height="42"
                 rx="14"
                 fill="none"
-                stroke={step >= 2 ? '#F5F5F5' : '#10A37F'}
+                stroke={step >= 2 ? tokens.onBackground : '#10A37F'}
                 strokeWidth="1.5"
                 strokeOpacity="0.85"
                 className="openai-petal-rect"
+                style={{ transition: 'stroke 240ms cubic-bezier(0.2, 0, 0, 1)' }}
               />
             </g>
           ))}
@@ -222,9 +243,13 @@ export const DesignSystemTransitionOverlay: React.FC<{
           <circle
             cx="60"
             cy="60"
-            r={step >= 2 ? 7 : 4}
+            r="4"
             fill="#10A37F"
-            style={{ transition: 'r 280ms cubic-bezier(0.16, 1, 0.3, 1)' }}
+            style={{
+              transformOrigin: '60px 60px',
+              transform: step >= 2 ? 'scale(1.75)' : 'scale(1)',
+              transition: 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1)',
+            }}
           />
         </svg>
       </div>
@@ -237,7 +262,7 @@ export const DesignSystemTransitionOverlay: React.FC<{
             fontWeight: 700,
             fontSize: '1.35rem',
             letterSpacing: '-0.03em',
-            color: '#F5F5F5',
+            color: tokens.onBackground,
           }}
         >
           n²sac
@@ -246,7 +271,7 @@ export const DesignSystemTransitionOverlay: React.FC<{
           style={{
             fontFamily: 'JetBrains Mono, ui-monospace, monospace',
             fontSize: '0.74rem',
-            color: '#A3A3A3',
+            color: tokens.onSurfaceVariant,
             letterSpacing: '0.04em',
             textTransform: 'uppercase',
             marginTop: 6,
@@ -260,7 +285,7 @@ export const DesignSystemTransitionOverlay: React.FC<{
           style={{
             width: 200,
             height: 2,
-            backgroundColor: '#262626',
+            backgroundColor: tokens.outlineVariant,
             margin: '18px auto 0',
             overflow: 'hidden',
             borderRadius: 2,

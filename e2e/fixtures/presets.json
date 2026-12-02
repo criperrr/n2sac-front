@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "default": "boletim-14",
+  "presets": {
+    "boletim-14": {
+      "description": "Authenticated INI3A student with 14 subjects across 4 bimesters (Boletim scroll, layout, and modal stress).",
+      "subjects_count": 14,
+      "monet_presets_count": 4,
+      "dev_announcements_count": 6
+    },
+    "monet-30-presets": {
+      "description": "Authenticated student with 30 saved Monet presets pre-seeded in localStorage (Settings & Monet Studio preset stress).",
+      "subjects_count": 14,
+      "monet_presets_count": 30,
+      "dev_announcements_count": 6
+    },
+    "turma-dev-20": {
+      "description": "Authenticated student with 20 rich Dev Announcements + polls + reactions + 8 classroom announcements (Turma / Desenvolvimento stress).",
+      "subjects_count": 14,
+      "monet_presets_count": 4,
+      "dev_announcements_count": 20
+    }
+  }
+}

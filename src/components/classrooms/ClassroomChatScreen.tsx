@@ -35,7 +35,7 @@ import { prefersReducedMotion } from '../../theme/motion';
 import { animateElementSizeMorph, type MorphSize } from '../../theme/contentSizeMorph';
 import { useBackLayer } from '../../navigation/backStack';
 import { usePushedPage } from '../expressive/PushedPage';
-import { getKeyboardGeometry, onKeyboardInsetChange } from '../../platform/keyboardInsets';
+import { useKeyboardPinnedBar } from '../../platform/keyboardInsets';
 import { MorphingLoadingState } from '../expressive/ShapeMorph';
 import { ProfileAvatar } from '../profile/ProfileAvatar';
 import { formatTime, REACTIONS, splitText } from '../social/chat/chatModel';
@@ -716,32 +716,40 @@ export const ClassroomChatScreen: React.FC<{
     hasBanner ? { editing, replyTo, refAnnouncement, pendingImage } : null
   );
   const [bannerExiting, setBannerExiting] = useState(false);
+  const bannerActiveRef = useRef(hasBanner);
   useEffect(() => {
     if (hasBanner) {
+      bannerActiveRef.current = true;
       setRenderedBanner({ editing, replyTo, refAnnouncement, pendingImage });
       setBannerExiting(false);
       return;
     }
-    if (!renderedBanner) return;
+    if (!bannerActiveRef.current) return;
     if (prefersReducedMotion()) {
+      bannerActiveRef.current = false;
       setRenderedBanner(null);
       setBannerExiting(false);
       return;
     }
     setBannerExiting(true);
     const t = window.setTimeout(() => {
+      bannerActiveRef.current = false;
       setRenderedBanner(null);
       setBannerExiting(false);
     }, 165);
     return () => window.clearTimeout(t);
-  }, [hasBanner, editing, replyTo, refAnnouncement, pendingImage, renderedBanner]);
+  }, [hasBanner, editing, replyTo, refAnnouncement, pendingImage]);
 
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const composerWrapRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
+  const anchorRef = useRef<{ height: number; top: number } | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const revRef = useRef(initialCache?.nextRev ?? 0);
   const lastTypingPing = useRef(0);
 
@@ -871,54 +879,72 @@ export const ClassroomChatScreen: React.FC<{
   // Elastic top/bottom overscroll rubber-band at the edges of the conversation.
   useChatOverscroll(listRef, contentRef, !loading && !error);
 
-  // Keyboard inset layout (same zero-recalc approach as 1:1 ChatScreen)
-  useLayoutEffect(() => {
-    let raf = 0;
-    const applyNow = () => {
-      raf = 0;
-      const el = surfaceRef.current;
-      if (!el) return;
-      const g = getKeyboardGeometry();
-      el.style.top = `${g.vvTop}px`;
-      el.style.height = `${g.vvHeight}px`;
-      el.style.paddingBottom = `max(env(safe-area-inset-bottom, 0px), ${g.inset}px)`;
+  // Keep the chat surface & header fixed while ONLY the bottom input area floats above the keyboard.
+  useKeyboardPinnedBar(composerWrapRef, listRef, stickRef);
+
+  // Stay pinned to the latest message when the composer banner or list resizes (batched in rAF,
+  // never interfering with an in-flight older-page scroll anchor restore).
+  useEffect(() => {
+    const el = listRef.current;
+    const content = contentRef.current;
+    if (!el || !content || typeof ResizeObserver === 'undefined') return;
+    let pinRaf = 0;
+    const schedulePin = () => {
+      if (!stickRef.current || anchorRef.current || pinRaf) return;
+      pinRaf = requestAnimationFrame(() => {
+        pinRaf = 0;
+        if (stickRef.current && !anchorRef.current) {
+          el.scrollTop = el.scrollHeight;
+        }
+      });
     };
-    const schedule = () => {
-      if (!raf) raf = requestAnimationFrame(applyNow);
-    };
-    applyNow();
-    const off = onKeyboardInsetChange(schedule);
+    const ro = new ResizeObserver(schedulePin);
+    ro.observe(el);
+    ro.observe(content);
     return () => {
-      off();
-      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+      if (pinRaf) cancelAnimationFrame(pinRaf);
     };
-  }, []);
+  }, [loading]);
 
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    const anchor = anchorRef.current;
+    if (anchor) {
+      // Older page prepended: keep the exact same message under the user's finger.
+      el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
+      anchorRef.current = null;
+      return;
+    }
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [messages, typingUsers, loading]);
 
   const loadOlder = useCallback(async () => {
-    if (loadingOlder || !hasMoreBefore || messages.length === 0) return;
-    const oldest = messages[0];
+    const current = messagesRef.current;
+    if (loadingOlder || !hasMoreBefore || current.length === 0) return;
+    const oldest = current[0];
     if (!oldest) return;
+    const el = listRef.current;
     setLoadingOlder(true);
     try {
       const payload = await fetchClassroomChannelMessages(token, channelKind, {
         beforeId: oldest.id,
         limit: PAGE_SIZE,
       });
+      if (el && payload.messages.length > 0) {
+        anchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      }
       applyPayload(payload, 'older');
+      if (payload.messages.length === 0) setHasMoreBefore(false);
     } catch {
       // ignore
     } finally {
       setLoadingOlder(false);
     }
-  }, [loadingOlder, hasMoreBefore, messages, token, channelKind, applyPayload]);
+  }, [loadingOlder, hasMoreBefore, token, channelKind, applyPayload]);
 
   const handleScroll = () => {
     const el = listRef.current;
@@ -966,7 +992,7 @@ export const ClassroomChatScreen: React.FC<{
         setRefAnnouncement(null);
         setPendingImage(null);
       }
-      requestAnimationFrame(() => inputRef.current?.focus());
+      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
     } catch (err) {
       showNotice(err instanceof NsacApiClientError ? err.message : 'Não foi possível enviar.');
     } finally {
@@ -1029,7 +1055,7 @@ export const ClassroomChatScreen: React.FC<{
     setReplyTo(m);
     setEditing(null);
     setActiveMenuId(null);
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   }, []);
 
   const handleStartEdit = useCallback((m: ClassroomChatMessage) => {
@@ -1037,7 +1063,7 @@ export const ClassroomChatScreen: React.FC<{
     setDraft(m.text);
     setReplyTo(null);
     setActiveMenuId(null);
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   }, []);
 
   const isOffTopic = channelKind === 'off_topic';
@@ -1215,6 +1241,15 @@ export const ClassroomChatScreen: React.FC<{
         </div>
       </div>
 
+      <div
+        ref={composerWrapRef}
+        style={{
+          flexShrink: 0,
+          position: 'relative',
+          zIndex: 3,
+          backgroundColor: tokens.surfaceContainerLow,
+        }}
+      >
       {/* Composer banners (animated M3 slide+fade enter & exit) */}
       {renderedBanner && (
         <div
@@ -1394,6 +1429,7 @@ export const ClassroomChatScreen: React.FC<{
         >
           <Send size={18} />
         </button>
+      </div>
       </div>
 
       {viewerGif && <GifViewer item={viewerGif} onClose={() => setViewerGif(null)} />}

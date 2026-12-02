@@ -1,0 +1,13 @@
+# Reusable Maestro Flow: Open Configurações (AdaptiveStudioScreen)
+# Precondition: App running with authenticated mock fixture (e.g., boletim-14 or monet-30-presets).
+appId: com.cti.n2sac
+---
+- extendedWaitUntil:
+    visible: "Configurações"
+    timeout: 8000
+- tapOn: "Configurações"
+- waitForAnimationToEnd:
+    timeout: 4000
+- extendedWaitUntil:
+    visible: "Aparência|Design|Tema|Monet|Aleatório"
+    timeout: 6000

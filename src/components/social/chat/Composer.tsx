@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CornerUpLeft, Keyboard, Pencil, Send, Sticker, X } from 'lucide-react';
 import { useM3Theme } from '../../../theme/ThemeContext';
 import { useBackLayer } from '../../../navigation/backStack';
-import { getKeyboardGeometry, onKeyboardInsetChange } from '../../../platform/keyboardInsets';
+import { getKeyboardGeometry, isKeyboardAnimating, onKeyboardInsetChange } from '../../../platform/keyboardInsets';
 import { Expandable } from '../../expressive/Expandable';
 import { chatTone, MAX_CHARS, type ChatItem } from './chatModel';
 import { haptic } from './MessageBubble';
@@ -30,30 +30,79 @@ export const Composer: React.FC<{
 }> = ({ draft, onDraftChange, onSend, onSendGif, replyTo, editing, peerFirstName, onCancelContext, disabledReason, quotaNote, inputRef }) => {
   const { tokens, isMaterialYou } = useM3Theme();
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [instantClose, setInstantClose] = useState(false);
   const [tab, setTab] = useState<PanelTab>('gifs');
+  const pendingPanelOpenRef = useRef<(() => void) | null>(null);
+
+  const cancelPendingPanelOpen = () => {
+    if (pendingPanelOpenRef.current) {
+      pendingPanelOpenRef.current();
+      pendingPanelOpenRef.current = null;
+    }
+  };
+
+  useEffect(() => () => cancelPendingPanelOpen(), []);
+
   // Back gesture/button closes the GIF/sticker panel first instead of leaving the chat.
-  useBackLayer(emojiOpen, () => setEmojiOpen(false), { kind: 'inline' });
+  useBackLayer(
+    emojiOpen,
+    () => {
+      cancelPendingPanelOpen();
+      setInstantClose(false);
+      setEmojiOpen(false);
+    },
+    { kind: 'inline' }
+  );
   useEffect(() => {
     if (!emojiOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopImmediatePropagation();
+        cancelPendingPanelOpen();
+        setInstantClose(false);
         setEmojiOpen(false);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [emojiOpen]);
+
   const openPanel = (next: PanelTab) => {
+    cancelPendingPanelOpen();
     if (emojiOpen && tab === next) {
+      // Switching directly back to the keyboard: collapse the panel immediately instead of
+      // running a 450ms Expandable height transition while `g.inset` is rising simultaneously.
+      setInstantClose(true);
       setEmojiOpen(false);
-      inputRef.current?.focus();
+      inputRef.current?.focus({ preventScroll: true });
       return;
     }
+    setInstantClose(false);
     setTab(next);
-    setEmojiOpen(true);
-    // The panel replaces the keyboard.
+    if (emojiOpen) return;
+    // The panel replaces the keyboard. If the IME is currently open, dismiss it first and open
+    // the panel as soon as the keyboard clears so `Expandable` never stacks on top of `g.inset`.
     inputRef.current?.blur();
+    if (getKeyboardGeometry().inset > 24) {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        cancelPendingPanelOpen();
+        setEmojiOpen(true);
+      };
+      const off = onKeyboardInsetChange(() => {
+        const g = getKeyboardGeometry();
+        if (g.inset <= 24 || !isKeyboardAnimating()) finish();
+      });
+      const timer = window.setTimeout(finish, 220);
+      pendingPanelOpenRef.current = () => {
+        off();
+        window.clearTimeout(timer);
+      };
+      return;
+    }
+    setEmojiOpen(true);
   };
   const [lastContext, setLastContext] = useState<{ mode: 'reply' | 'edit'; item: ChatItem } | null>(null);
   const sendRef = useRef<HTMLButtonElement>(null);
@@ -61,27 +110,39 @@ export const Composer: React.FC<{
   const keepFocusRef = useRef(false);
   const isTouchDevice = typeof window !== 'undefined' && 'ontouchstart' in window;
 
-  // Size the GIF/sticker panel directly with plain `style.height` (never CSS custom properties),
-  // batched in rAF so opening/closing the Android keyboard triggers 0 descendant style recalcs.
+  // Size the GIF/sticker panel directly with plain `style.height` (never CSS custom properties).
+  // Skip per-frame height mutations while the keyboard is actively sliding so `Expandable` and
+  // `g.inset` never fight over layout; recompute cleanly on open, viewport resize, and once IME settles.
   useLayoutEffect(() => {
     if (!emojiOpen) return;
     let rafId = 0;
+    let retries = 0;
     const applyHeight = () => {
       rafId = 0;
       const el = panelRef.current;
-      if (!el) return;
+      if (!el) {
+        if (retries < 4) {
+          retries += 1;
+          rafId = requestAnimationFrame(applyHeight);
+        }
+        return;
+      }
+      retries = 0;
       const g = getKeyboardGeometry();
       const usable = Math.max(220, (g.vvHeight || window.innerHeight) - g.inset);
       const h = Math.max(180, Math.min(440, usable * 0.62, usable - 170));
       el.style.height = `${Math.round(h)}px`;
     };
-    const schedule = () => {
+    const scheduleIfSettled = () => {
+      if (isKeyboardAnimating()) return;
       if (!rafId) rafId = requestAnimationFrame(applyHeight);
     };
     applyHeight();
-    const off = onKeyboardInsetChange(schedule);
+    const off = onKeyboardInsetChange(scheduleIfSettled);
+    window.addEventListener('resize', scheduleIfSettled);
     return () => {
       off();
+      window.removeEventListener('resize', scheduleIfSettled);
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [emojiOpen, tab]);
@@ -220,7 +281,13 @@ export const Composer: React.FC<{
             aria-label="Mensagem"
             enterKeyHint={isTouchDevice ? 'enter' : 'send'}
             onChange={(e) => onDraftChange(e.target.value)}
-            onFocus={() => setEmojiOpen(false)}
+            onFocus={() => {
+              cancelPendingPanelOpen();
+              if (emojiOpen) {
+                setInstantClose(true);
+                setEmojiOpen(false);
+              }
+            }}
             onKeyDown={(e) => {
               // Enter sends on hardware keyboards; on phones Enter adds a line without closing the IME.
               if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
@@ -354,59 +421,62 @@ export const Composer: React.FC<{
         </button>
       </form>
 
-      <Expandable open={emojiOpen}>
-        <div
-          ref={panelRef}
-          className="nsac-chat-emoji-panel"
-          style={{
-            marginTop: 8,
-            height: 380,
-            display: 'flex',
-            flexDirection: 'column',
-            borderRadius: isMaterialYou ? 22 : 12,
-            backgroundColor: chatTone(tokens, 5),
-            overflow: 'hidden',
-            contain: 'layout style paint',
-          }}
-        >
-          <div role="tablist" aria-label="Painel" style={{ display: 'flex', gap: 4, padding: '8px 8px 0' }}>
-            {(
-              [
-                { id: 'gifs', label: 'GIFs', icon: <span style={{ fontSize: '0.62rem', fontWeight: 900 }}>GIF</span> },
-                { id: 'stickers', label: 'Figurinhas', icon: <Sticker size={15} /> },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === t.id}
-                onClick={() => setTab(t.id)}
-                className="nsac-chat-tab"
-                style={{
-                  backgroundColor: tab === t.id ? tokens.secondaryContainer : 'transparent',
-                  color: tab === t.id ? tokens.onSecondaryContainer : tokens.onSurfaceVariant,
-                }}
-              >
-                {t.icon}
-                {t.label}
-              </button>
-            ))}
+      {!instantClose && (
+        <Expandable open={emojiOpen}>
+          <div
+            ref={panelRef}
+            className="nsac-chat-emoji-panel"
+            style={{
+              marginTop: 8,
+              height: 380,
+              display: 'flex',
+              flexDirection: 'column',
+              borderRadius: isMaterialYou ? 22 : 12,
+              backgroundColor: chatTone(tokens, 5),
+              overflow: 'hidden',
+              contain: 'layout style paint',
+            }}
+          >
+            <div role="tablist" aria-label="Painel" style={{ display: 'flex', gap: 4, padding: '8px 8px 0' }}>
+              {(
+                [
+                  { id: 'gifs', label: 'GIFs', icon: <span style={{ fontSize: '0.62rem', fontWeight: 900 }}>GIF</span> },
+                  { id: 'stickers', label: 'Figurinhas', icon: <Sticker size={15} /> },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.id}
+                  onClick={() => setTab(t.id)}
+                  className="nsac-chat-tab"
+                  style={{
+                    backgroundColor: tab === t.id ? tokens.secondaryContainer : 'transparent',
+                    color: tab === t.id ? tokens.onSecondaryContainer : tokens.onSurfaceVariant,
+                  }}
+                >
+                  {t.icon}
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <div key={tab} className="nsac-chat-panel-body" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+              {emojiOpen && (
+                <GifExplorer
+                  kind={tab}
+                  onPick={(item) => {
+                    haptic(10);
+                    setInstantClose(false);
+                    setEmojiOpen(false);
+                    onSendGif(item);
+                  }}
+                />
+              )}
+            </div>
           </div>
-          <div key={tab} className="nsac-chat-panel-body" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-            {emojiOpen && (
-              <GifExplorer
-                kind={tab}
-                onPick={(item) => {
-                  haptic(10);
-                  setEmojiOpen(false);
-                  onSendGif(item);
-                }}
-              />
-            )}
-          </div>
-        </div>
-      </Expandable>
+        </Expandable>
+      )}
     </div>
   );
 };

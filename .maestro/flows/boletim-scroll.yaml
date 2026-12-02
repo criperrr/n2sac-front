@@ -1,0 +1,24 @@
+# Reusable Maestro Flow: Boletim 14-Subject Scroll & Layout Stress
+# Recommended fixture: boletim-14
+appId: com.cti.n2sac
+---
+- extendedWaitUntil:
+    visible: "Boletim"
+    timeout: 8000
+- tapOn: "Boletim"
+- waitForAnimationToEnd:
+    timeout: 3000
+- repeat:
+    times: 4
+    commands:
+      - swipe:
+          direction: UP
+          duration: 180
+- repeat:
+    times: 4
+    commands:
+      - swipe:
+          direction: DOWN
+          duration: 180
+- waitForAnimationToEnd:
+    timeout: 2000

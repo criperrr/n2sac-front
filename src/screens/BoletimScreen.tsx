@@ -1,16 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ExpressiveModal, MetricTile, ModalHeader, useTransformOrigin } from '../components/expressive/ExpressiveModal';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTransformOrigin } from '../components/expressive/ExpressiveModal';
 import {
   Search,
   TrendingUp,
   TrendingDown,
-  AlertTriangle,
   CheckCircle2,
   Award,
   X,
   SlidersHorizontal,
   Users,
-  Calendar,
   ChevronRight,
   Table2,
   Rows3,
@@ -36,7 +34,8 @@ import { Capacitor } from '@capacitor/core';
 import { createBoletimPdfLink, fetchBoletimPdf, fetchCustomSliceAnalytics } from '../api/nsacClient';
 import { openExternalUrl } from '../platform/openExternal';
 import { renderSubjectIcon, stripAccents } from '../utils/subjectIcons';
-import type { AllYearsResponse, CustomSliceAnalyticsResponse, FullGrades, UnifiedBimesterData, YearInfo } from '../api/types';
+import type { AllYearsResponse, CustomSliceAnalyticsResponse, UnifiedBimesterData, YearInfo } from '../api/types';
+import type { M3ColorTokens } from '../theme/materialYou';
 import { useM3Theme } from '../theme/ThemeContext';
 import {
   AnimatedNumber,
@@ -49,7 +48,13 @@ import {
 import { useBackLayer } from '../navigation/backStack';
 import { MorphingLoadingState } from '../components/expressive/ShapeMorph';
 import { Expandable } from '../components/expressive/Expandable';
-import { GradeRevealScore } from '../components/GradeRevealScore';
+import {
+  CTI_PASSING_POINTS_TOTAL,
+  analyzeSubject,
+  normalizeYearInfo,
+  type SubjectAcademicAnalysis,
+} from '../utils/boletimHelpers';
+import { SubjectDetailsModal } from '../components/boletim/SubjectDetailsModal';
 
 type BimesterViewMode = 'overview' | '1' | '2' | '3' | '4' | 'compare' | 'recovery';
 type BoletimLayoutMode = 'table' | 'cards' | 'grid' | 'comparative';
@@ -94,9 +99,6 @@ const DEFAULT_ADVANCED_FILTERS: AdvancedBoletimFilters = {
 };
 
 const LAYOUT_STORAGE_KEY = 'n2sac_boletim_layout_v1';
-const CTI_PASSING_POINTS_TOTAL = 24.0;
-const CTI_MAX_POINTS_TOTAL = 40.0;
-const CTI_PASSING_AVERAGE = 6.0;
 
 function levenshteinDistance(a: string, b: string): number {
   const m = a.length;
@@ -188,247 +190,12 @@ function classifySubjectArea(subjectName: string): SubjectAreaKey {
   return 'tecnicas';
 }
 
-export interface SubjectAcademicAnalysis {
-  subject: FullGrades;
-  postedCount: number;
-  remainingBimesters: number;
-  accumulatedPoints: number;
-  guaranteedAnnualAvg: number;
-  extraAvgPoints: number;
-  pointsRemainingTo24: number;
-  requiredGradePerRemaining: number;
-  personalAvg: number | null;
-  classAvg: number | null;
-  deltaVsClass: number | null;
-  latestBimester: number | null;
-  latestGrade: number | null;
-  previousBimester: number | null;
-  previousGrade: number | null;
-  trendDelta: number | null;
-  totalAbsences: number;
-  absenceSharePercent: number;
-  hasSatRecovery: boolean;
-  hasFailedRecovery: boolean;
-  hasAnyRecovery: boolean;
-  goalStatus:
-    | 'passed_24'
-    | 'comfortable'
-    | 'attention'
-    | 'needs_recovery'
-    | 'completed_pass'
-    | 'completed_fail'
-    | 'pending';
-  goalBadgeText: string;
-  goalDetailText: string;
-}
-
-/**
- * In NSAC Online, when a bimester has NOT been posted yet by the teacher,
- * NSAC returns `0,0` for the student's grade (`M.B. = 0.0`) AND `0,0` for the
- * class average (`M.T. = 0.0`), with `recovery = false` and `recoveryCode = 'NAC'`.
- * Treating those `0.0` placeholders as posted grades would falsely fail in-progress
- * students, create fake `-10.0` trend drops, and drag down annual averages.
- */
-export function isBimesterPosted(bi: UnifiedBimesterData): boolean {
-  const pGrade = bi.personal.grade;
-  const cGrade = bi.class.averageGrade;
-  if (pGrade === null || pGrade === undefined) return false;
-  if (
-    pGrade === 0 &&
-    (cGrade === null || cGrade === undefined || cGrade === 0) &&
-    !bi.personal.recovery &&
-    (!bi.personal.recoveryCode || bi.personal.recoveryCode === 'NAC')
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function normalizeYearInfo(yr: YearInfo): YearInfo {
-  return {
-    ...yr,
-    grades: yr.grades.map((subj) => {
-      const normalizedBimesters = subj.bimesters.map((bi) => {
-        const posted = isBimesterPosted(bi);
-        const classPosted =
-          bi.class.averageGrade !== null &&
-          bi.class.averageGrade !== undefined &&
-          (bi.class.averageGrade > 0 || posted);
-        return {
-          ...bi,
-          personal: {
-            ...bi.personal,
-            grade: posted ? bi.personal.grade : null,
-          },
-          class: {
-            ...bi.class,
-            averageGrade: classPosted ? bi.class.averageGrade : null,
-          },
-        };
-      });
-      return {
-        ...subj,
-        bimesters: normalizedBimesters,
-      };
-    }),
-  };
-}
-
 function formatShortYearPill(y: YearInfo): string {
   const seriesMatch = y.title.match(/([1-4])\s*[º°]/i) ?? y.title.match(/\b[A-Z]{2,4}([1-4])\b/i);
   if (seriesMatch?.[1]) {
     return `${y.year} • ${seriesMatch[1]}º Ano`;
   }
   return String(y.year);
-}
-
-function formatPtBr(num: number, decimals: number): string {
-  return num.toFixed(decimals).replace('.', ',');
-}
-
-export function analyzeSubject(
-  subject: FullGrades,
-  yearTotalAbsences: number,
-  yearStatus: string
-): SubjectAcademicAnalysis {
-  const sortedBimesters = [...subject.bimesters].sort((a, b) => a.bimester - b.bimester);
-  const postedBimesters = sortedBimesters.filter((b) => isBimesterPosted(b));
-  const postedClassBimesters = sortedBimesters.filter(
-    (b) => b.class.averageGrade !== null && b.class.averageGrade > 0
-  );
-
-  const postedCount = postedBimesters.length;
-  const remainingBimesters = Math.max(0, 4 - postedCount);
-
-  const accumulatedPoints = postedBimesters.reduce(
-    (acc, b) => acc + (b.personal.grade ?? 0),
-    0
-  );
-  const guaranteedAnnualAvg = accumulatedPoints / 4;
-  const extraAvgPoints = Math.max(0, (accumulatedPoints - CTI_PASSING_POINTS_TOTAL) / 4);
-  const pointsRemainingTo24 = Math.max(0, CTI_PASSING_POINTS_TOTAL - accumulatedPoints);
-  const requiredGradePerRemaining =
-    remainingBimesters > 0 ? pointsRemainingTo24 / remainingBimesters : 0;
-
-  // While bimesters are still remaining (`remainingBimesters > 0`), NSAC's `results.grade`
-  // divides accumulated points by 4 prematurely (e.g. 19.5 / 4 = 4.9 after 2 bimesters).
-  // Use the true average of posted bimesters while in progress.
-  const personalAvg =
-    remainingBimesters === 0 && subject.results.grade !== null && subject.results.grade > 0
-      ? subject.results.grade
-      : postedCount > 0
-        ? accumulatedPoints / postedCount
-        : null;
-
-  const classAvg =
-    postedClassBimesters.length > 0
-      ? postedClassBimesters.reduce((acc, b) => acc + (b.class.averageGrade ?? 0), 0) /
-        postedClassBimesters.length
-      : null;
-
-  const deltaVsClass =
-    personalAvg !== null && classAvg !== null ? personalAvg - classAvg : null;
-
-  const latestPosted = postedBimesters[postedBimesters.length - 1] ?? null;
-  const prevPosted =
-    postedBimesters.length >= 2 ? (postedBimesters[postedBimesters.length - 2] ?? null) : null;
-
-  const latestBimester = latestPosted?.bimester ?? null;
-  const latestGrade = latestPosted?.personal.grade ?? null;
-  const previousBimester = prevPosted?.bimester ?? null;
-  const previousGrade = prevPosted?.personal.grade ?? null;
-  const trendDelta =
-    latestGrade !== null && previousGrade !== null ? latestGrade - previousGrade : null;
-
-  const totalAbsences = subject.results.totalAbsences;
-  const absenceSharePercent =
-    yearTotalAbsences > 0 ? (totalAbsences / yearTotalAbsences) * 100 : 0;
-
-  const hasSatRecovery = sortedBimesters.some(
-    (b) => b.personal.recoveryCode === 'SAT' || b.personal.recovered === true
-  );
-  const hasFailedRecovery = sortedBimesters.some(
-    (b) => b.personal.recoveryCode === 'INS' || b.personal.recoveryCode === 'NC'
-  );
-  const hasAnyRecovery = sortedBimesters.some(
-    (b) =>
-      b.personal.recovery ||
-      (b.personal.recoveryCode !== undefined && b.personal.recoveryCode !== 'NAC')
-  );
-
-  const isCompletedYear =
-    !stripAccents(yearStatus).includes('cursando') && remainingBimesters === 0;
-
-  let goalStatus: SubjectAcademicAnalysis['goalStatus'];
-  let goalBadgeText: string;
-  let goalDetailText: string;
-
-  if (postedCount === 0) {
-    goalStatus = 'pending';
-    goalBadgeText = 'Aguardando lançamento';
-    goalDetailText = 'Nenhum bimestre lançado até o momento';
-  } else if (accumulatedPoints >= CTI_PASSING_POINTS_TOTAL - 0.001) {
-    const extraFormatted = formatPtBr(extraAvgPoints, 2);
-    const guaranteedFormatted = formatPtBr(guaranteedAnnualAvg, 2);
-    const badgeSuffix =
-      extraAvgPoints >= 0.01
-        ? `+${extraFormatted} na média`
-        : 'média 6,00 garantida';
-
-    if (remainingBimesters === 0 || isCompletedYear) {
-      goalStatus = 'completed_pass';
-      goalBadgeText = `Aprovado (${badgeSuffix})`;
-      goalDetailText = `Média final: ${guaranteedFormatted} (+${extraFormatted} acima de 6,0 • ${formatPtBr(accumulatedPoints, 1)}/40 pts)`;
-    } else {
-      goalStatus = 'passed_24';
-      goalBadgeText = `Aprovado (${badgeSuffix})`;
-      goalDetailText = `Média anual garantida: ${guaranteedFormatted} (+${extraFormatted} acima de 6,0 com ${postedCount} bim.)`;
-    }
-  } else if (remainingBimesters === 0) {
-    const finalPass = (personalAvg ?? 0) >= CTI_PASSING_AVERAGE && !hasFailedRecovery;
-    goalStatus = finalPass ? 'completed_pass' : 'completed_fail';
-    goalBadgeText = finalPass ? 'Aprovado' : 'Exame / Retido';
-    goalDetailText = `Média anual: ${formatPtBr(guaranteedAnnualAvg, 2)} (${formatPtBr(accumulatedPoints, 1)} / 24,0 pts)`;
-  } else if (requiredGradePerRemaining <= 6.0) {
-    goalStatus = 'comfortable';
-    goalBadgeText = `Precisa de ${formatPtBr(requiredGradePerRemaining, 1)}/bim (${remainingBimesters} restantes)`;
-    goalDetailText = `Faltam ${formatPtBr(pointsRemainingTo24, 1)} pts (+${formatPtBr(pointsRemainingTo24 / 4, 2)} na média anual) p/ fechar 24,0`;
-  } else if (requiredGradePerRemaining <= 10.0) {
-    goalStatus = 'attention';
-    goalBadgeText = `Precisa de ${formatPtBr(requiredGradePerRemaining, 1)}/bim p/ média 6,0`;
-    goalDetailText = `Faltam ${formatPtBr(pointsRemainingTo24, 1)} pts em ${remainingBimesters} bimestre(s) p/ fechar 24,0`;
-  } else {
-    goalStatus = 'needs_recovery';
-    goalBadgeText = `Exige Recuperação (faltam ${formatPtBr(pointsRemainingTo24, 1)} pts)`;
-    goalDetailText = `Meta por bimestre (${formatPtBr(requiredGradePerRemaining, 1)}) supera 10,0`;
-  }
-
-  return {
-    subject,
-    postedCount,
-    remainingBimesters,
-    accumulatedPoints,
-    guaranteedAnnualAvg,
-    extraAvgPoints,
-    pointsRemainingTo24,
-    requiredGradePerRemaining,
-    personalAvg,
-    classAvg,
-    deltaVsClass,
-    latestBimester,
-    latestGrade,
-    previousBimester,
-    previousGrade,
-    trendDelta,
-    totalAbsences,
-    absenceSharePercent,
-    hasSatRecovery,
-    hasFailedRecovery,
-    hasAnyRecovery,
-    goalStatus,
-    goalBadgeText,
-    goalDetailText,
-  };
 }
 
 export const BoletimScreen: React.FC<{
@@ -1841,6 +1608,7 @@ export const BoletimScreen: React.FC<{
       {/* 2. SLIM TOOLBAR — Just bimesters, search & 1 unified Visualização/Filtros toggle */}
       <section
         data-no-size-morph
+        className="nsac-boletim-toolbar"
         style={{
           display: 'flex',
           flexDirection: 'column',
@@ -1848,8 +1616,6 @@ export const BoletimScreen: React.FC<{
           padding: isMaterialYou ? '10px 14px' : '10px 12px',
           borderRadius: isMaterialYou ? 24 : 12,
           backgroundColor: `${tokens.surfaceContainerLow}CC`,
-          backdropFilter: 'blur(16px) saturate(150%)',
-          WebkitBackdropFilter: 'blur(16px) saturate(150%)',
           border: `1px solid ${tokens.outlineVariant}`,
         }}
       >
@@ -2582,32 +2348,33 @@ export const BoletimScreen: React.FC<{
           mathPassedCount={yearAnalytics.mathPassedCount}
           subjectCount={yearAnalytics.subjectCount}
           selectedSubjectName={selectedSubjectName}
-          onSelectSubject={(name) => setSelectedSubjectName(name)}
+          onSelectSubject={setSelectedSubjectName}
         />
       ) : layoutMode === 'grid' ? (
         <CompactBentoGridView
           analyses={filteredAnalyses}
           selectedSubjectName={selectedSubjectName}
-          onSelectSubject={(name) => setSelectedSubjectName(name)}
+          onSelectSubject={setSelectedSubjectName}
         />
       ) : layoutMode === 'comparative' ? (
         <ComparativeXRayView
           analyses={filteredAnalyses}
           selectedSubjectName={selectedSubjectName}
-          onSelectSubject={(name) => setSelectedSubjectName(name)}
+          onSelectSubject={setSelectedSubjectName}
         />
       ) : (
         <section data-no-size-morph style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           {filteredAnalyses.map((analysis, idx) => (
-            <SubjectSegmentedRow
-              key={analysis.subject.subjectName}
-              analysis={analysis}
-              index={idx}
-              total={filteredAnalyses.length}
-              viewMode={viewMode}
-              selected={selectedSubjectName === analysis.subject.subjectName}
-              onSelect={() => setSelectedSubjectName(analysis.subject.subjectName)}
-            />
+            <div key={analysis.subject.subjectName} className="nsac-subject-card-slot">
+              <SubjectSegmentedRow
+                analysis={analysis}
+                index={idx}
+                total={filteredAnalyses.length}
+                viewMode={viewMode}
+                selected={selectedSubjectName === analysis.subject.subjectName}
+                onSelectSubject={setSelectedSubjectName}
+              />
+            </div>
           ))}
         </section>
       )}
@@ -3604,6 +3371,24 @@ const OfficialNsacTableView: React.FC<{
   );
 };
 
+function getGradeBadgeColors(
+  tokens: M3ColorTokens,
+  grade: number | null,
+  recCode?: string,
+  isRec?: boolean
+) {
+  if (grade === null) {
+    return { bg: tokens.surfaceContainerHighest, fg: tokens.onSurfaceVariant };
+  }
+  if (recCode === 'INS' || recCode === 'NC' || grade < 6.0) {
+    return { bg: tokens.errorContainer, fg: tokens.onErrorContainer };
+  }
+  if (recCode === 'SAT' || isRec) {
+    return { bg: tokens.gradeWarningContainer, fg: tokens.onGradeWarningContainer };
+  }
+  return { bg: tokens.gradeSuccessContainer, fg: tokens.onGradeSuccessContainer };
+}
+
 /**
  * LAYOUT 2: CARDS EXPRESSIVOS (Segmented Tonal Cards with Academic Projections)
  */
@@ -3613,10 +3398,14 @@ const SubjectSegmentedRow: React.FC<{
   total: number;
   viewMode: BimesterViewMode;
   selected: boolean;
-  onSelect: () => void;
-}> = ({ analysis, index, total, viewMode, selected, onSelect }) => {
+  onSelectSubject: (name: string) => void;
+}> = React.memo(({ analysis, index, total, viewMode, selected, onSelectSubject }) => {
   const { tokens } = useM3Theme();
   const { subject } = analysis;
+
+  const handleSelect = useCallback(() => {
+    onSelectSubject(subject.subjectName);
+  }, [onSelectSubject, subject.subjectName]);
 
   const targetBiNum =
     viewMode === '1' || viewMode === '2' || viewMode === '3' || viewMode === '4'
@@ -3632,20 +3421,8 @@ const SubjectSegmentedRow: React.FC<{
   const classAvg =
     focusedBimester !== null ? focusedBimester.class.averageGrade : analysis.classAvg;
 
-  const getGradeBadgeColors = (grade: number | null, recCode?: string, isRec?: boolean) => {
-    if (grade === null) {
-      return { bg: tokens.surfaceContainerHighest, fg: tokens.onSurfaceVariant };
-    }
-    if (recCode === 'INS' || recCode === 'NC' || grade < 6.0) {
-      return { bg: tokens.errorContainer, fg: tokens.onErrorContainer };
-    }
-    if (recCode === 'SAT' || isRec) {
-      return { bg: tokens.gradeWarningContainer, fg: tokens.onGradeWarningContainer };
-    }
-    return { bg: tokens.gradeSuccessContainer, fg: tokens.onGradeSuccessContainer };
-  };
-
   const mainBadge = getGradeBadgeColors(
+    tokens,
     personalAvg,
     focusedBimester?.personal.recoveryCode,
     focusedBimester?.personal.recovery || analysis.hasSatRecovery
@@ -3659,7 +3436,7 @@ const SubjectSegmentedRow: React.FC<{
       total={total}
       staggerIndex={index}
       selected={selected}
-      onClick={onSelect}
+      onClick={handleSelect}
       style={{ padding: '16px 18px' }}
     >
       <div
@@ -3798,6 +3575,7 @@ const SubjectSegmentedRow: React.FC<{
             >
               {subject.bimesters.map((bi) => {
                 const bc = getGradeBadgeColors(
+                  tokens,
                   bi.personal.grade,
                   bi.personal.recoveryCode,
                   bi.personal.recovery
@@ -3885,7 +3663,7 @@ const SubjectSegmentedRow: React.FC<{
       </div>
     </ExpressiveSegmentedCard>
   );
-};
+});
 
 /**
  * LAYOUT 3: GRADE COMPACTA (Bento Grid Cards with 4-Bimester Mini Bar Chart & 24-Point Target)
@@ -3924,7 +3702,7 @@ const CompactBentoGridView: React.FC<{
                 onSelectSubject(subject.subjectName);
               }
             }}
-            className="m3-segmented-card"
+            className="m3-segmented-card nsac-subject-card-slot"
             style={{
               animationDelay: `${Math.min(idx * 25, 280)}ms`,
               borderRadius: 26,
@@ -4118,8 +3896,8 @@ const ComparativeXRayView: React.FC<{
         const barMagnitudePct = Math.min(50, (Math.abs(delta) / 4.0) * 50);
 
         return (
+          <div key={item.subject.subjectName} className="nsac-subject-card-slot">
           <ExpressiveSegmentedCard
-            key={item.subject.subjectName}
             index={idx}
             total={sorted.length}
             staggerIndex={idx}
@@ -4239,549 +4017,9 @@ const ComparativeXRayView: React.FC<{
               </div>
             </div>
           </ExpressiveSegmentedCard>
+          </div>
         );
       })}
     </section>
-  );
-};
-
-/**
- * CENTERED PORTAL MODAL FOR DETAILED SUBJECT BREAKDOWN
- * Rendered via `createPortal(..., document.body)` so it is NEVER trapped inside
- * any transformed parent container and always centers cleanly in the viewport.
- */
-export interface SubjectNewGradeBanner {
-  bimester: number;
-  personalGrade: number | null;
-  classAverage: number | null;
-  previousGrade: number | null;
-  eyebrow?: string;
-  headline?: string;
-  allSubjects?: { subject: string; bimester: number; personal_grade: number | null }[];
-  onSelectSubject?: (subject: string, bimester: number) => void;
-}
-
-export const SubjectEvolutionMiniChart: React.FC<{
-  bimesters: UnifiedBimesterData[];
-  highlightBimester?: number | null;
-}> = ({ bimesters, highlightBimester = null }) => {
-  const { tokens } = useM3Theme();
-  const sorted = [...bimesters].sort((a, b) => a.bimester - b.bimester);
-  const postedAny = sorted.some((b) => b.personal.grade !== null || b.class.averageGrade !== null);
-  if (!postedAny) return null;
-
-  const width = 320;
-  const height = 116;
-  const padL = 24;
-  const padR = 16;
-  const padT = 14;
-  const padB = 22;
-  const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
-
-  const xOf = (idx: number) => padL + (sorted.length > 1 ? (idx / (sorted.length - 1)) * plotW : plotW / 2);
-  const yOf = (val: number) => padT + (1 - Math.max(0, Math.min(10, val)) / 10) * plotH;
-
-  const personalPts = sorted
-    .map((b, i) => (b.personal.grade !== null ? { x: xOf(i), y: yOf(b.personal.grade), val: b.personal.grade, bi: b.bimester } : null))
-    .filter((p): p is { x: number; y: number; val: number; bi: number } => p !== null);
-  const classPts = sorted
-    .map((b, i) => (b.class.averageGrade !== null ? { x: xOf(i), y: yOf(b.class.averageGrade), val: b.class.averageGrade, bi: b.bimester } : null))
-    .filter((p): p is { x: number; y: number; val: number; bi: number } => p !== null);
-
-  const linePath = (pts: { x: number; y: number }[]) =>
-    pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-
-  return (
-    <div
-      style={{
-        padding: '12px 14px 10px',
-        borderRadius: 18,
-        backgroundColor: tokens.surfaceContainerHigh,
-        border: `1px solid ${tokens.outlineVariant}`,
-        marginBottom: 16,
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: '0.74rem', fontWeight: 800, color: tokens.onSurface, textTransform: 'uppercase', letterSpacing: '0.02em' }}>
-          Evolução Bimestral
-        </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.7rem', color: tokens.onSurfaceVariant, fontWeight: 700 }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <span style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: tokens.primary }} /> Sua nota
-          </span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <span style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: tokens.outline }} /> Sala (M.T.)
-          </span>
-        </div>
-      </div>
-
-      <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}>
-        {[0, 6, 10].map((tick) => {
-          const y = yOf(tick);
-          return (
-            <g key={tick}>
-              <line
-                x1={padL}
-                x2={width - padR}
-                y1={y}
-                y2={y}
-                stroke={tick === 6 ? tokens.gradeWarning : tokens.outlineVariant}
-                strokeWidth={tick === 6 ? 1.1 : 0.7}
-                strokeDasharray={tick === 6 ? '4 3' : undefined}
-                opacity={tick === 6 ? 0.75 : 0.5}
-              />
-              <text
-                x={padL - 5}
-                y={y + 3}
-                textAnchor="end"
-                fontSize="9"
-                fill={tick === 6 ? tokens.gradeWarning : tokens.onSurfaceVariant}
-                fontWeight={tick === 6 ? 800 : 600}
-              >
-                {tick}
-              </text>
-            </g>
-          );
-        })}
-
-        {classPts.length >= 2 && (
-          <path d={linePath(classPts)} fill="none" stroke={tokens.outline} strokeWidth={2} strokeDasharray="4 3" strokeLinecap="round" />
-        )}
-        {personalPts.length >= 2 && (
-          <path d={linePath(personalPts)} fill="none" stroke={tokens.primary} strokeWidth={2.8} strokeLinecap="round" strokeLinejoin="round" />
-        )}
-
-        {classPts.map((p) => (
-          <circle key={`c-${p.bi}`} cx={p.x} cy={p.y} r={3} fill={tokens.surfaceContainerHigh} stroke={tokens.outline} strokeWidth={1.8} />
-        ))}
-
-        {personalPts.map((p) => {
-          const isNew = highlightBimester === p.bi;
-          return (
-            <g key={`p-${p.bi}`}>
-              {isNew && <circle cx={p.x} cy={p.y} r={8} fill={tokens.primary} opacity={0.22} />}
-              <circle cx={p.x} cy={p.y} r={isNew ? 4.8 : 3.8} fill={tokens.primary} stroke={tokens.surfaceContainerHigh} strokeWidth={1.8} />
-              <text
-                x={p.x}
-                y={p.y - 8}
-                textAnchor="middle"
-                fontSize="9.5"
-                fontWeight={800}
-                fill={tokens.onSurface}
-              >
-                {formatPtBr(p.val, 1)}
-              </text>
-            </g>
-          );
-        })}
-
-        {sorted.map((b, i) => (
-          <text
-            key={`lbl-${b.bimester}`}
-            x={xOf(i)}
-            y={height - 4}
-            textAnchor="middle"
-            fontSize="9.5"
-            fontWeight={highlightBimester === b.bimester ? 800 : 600}
-            fill={highlightBimester === b.bimester ? tokens.primary : tokens.onSurfaceVariant}
-          >
-            {b.bimester}º Bim
-          </text>
-        ))}
-      </svg>
-    </div>
-  );
-};
-
-export const SubjectDetailsModal: React.FC<{
-  analysis: SubjectAcademicAnalysis;
-  classCode: string;
-  year: number;
-  originEl: HTMLElement | null;
-  onClose: () => void;
-  newGradeBanner?: SubjectNewGradeBanner | null;
-}> = ({ analysis, classCode, year, originEl, onClose, newGradeBanner = null }) => {
-  const { tokens } = useM3Theme();
-  const { subject } = analysis;
-  const goalPositive = analysis.goalStatus === 'passed_24' || analysis.goalStatus === 'completed_pass';
-  const goalNegative = analysis.goalStatus === 'needs_recovery' || analysis.goalStatus === 'completed_fail';
-  const goalColor = goalPositive
-    ? tokens.onGradeSuccessContainer
-    : goalNegative
-      ? tokens.onErrorContainer
-      : tokens.onGradeWarningContainer;
-
-  const bannerBimesterData = newGradeBanner
-    ? subject.bimesters.find((b) => b.bimester === newGradeBanner.bimester) ?? null
-    : null;
-  const bannerGrade = newGradeBanner?.personalGrade ?? bannerBimesterData?.personal.grade ?? analysis.latestGrade;
-  const bannerClassAvg = newGradeBanner?.classAverage ?? bannerBimesterData?.class.averageGrade ?? analysis.classAvg;
-  const bannerPrevGrade = newGradeBanner?.previousGrade ?? analysis.previousGrade;
-  const bannerDiffClass =
-    bannerGrade !== null && bannerClassAvg !== null ? bannerGrade - bannerClassAvg : null;
-  const bannerEvolution =
-    bannerGrade !== null && bannerPrevGrade !== null ? bannerGrade - bannerPrevGrade : null;
-
-  return (
-    <ExpressiveModal ariaLabel={`Detalhes de ${subject.subjectName}`} onClose={onClose} originEl={originEl}>
-      {(close) => (
-      <>
-        <ModalHeader
-          icon={renderSubjectIcon(subject.subjectName, 21)}
-          eyebrow={
-            newGradeBanner
-              ? newGradeBanner.eyebrow || `Nova nota lançada • ${classCode} • ${year}`
-              : `${classCode} • Ano Letivo ${year}`
-          }
-          title={subject.subjectName}
-          onClose={() => close()}
-        />
-
-        {newGradeBanner && (
-          <div
-            style={{
-              marginTop: 14,
-              padding: '14px 16px',
-              borderRadius: 20,
-              backgroundColor: tokens.primaryContainer,
-              color: tokens.onPrimaryContainer,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-            }}
-          >
-            {newGradeBanner.headline && (
-              <div style={{ fontSize: '0.8rem', fontWeight: 700, opacity: 0.92 }}>
-                {newGradeBanner.headline}
-              </div>
-            )}
-            {newGradeBanner.allSubjects && newGradeBanner.allSubjects.length > 1 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {newGradeBanner.allSubjects.map((item) => {
-                  const active =
-                    stripAccents(item.subject) === stripAccents(subject.subjectName) &&
-                    item.bimester === newGradeBanner.bimester;
-                  return (
-                    <button
-                      key={`${item.subject}-${item.bimester}`}
-                      type="button"
-                      onClick={() => newGradeBanner.onSelectSubject?.(item.subject, item.bimester)}
-                      style={{
-                        padding: '4px 10px',
-                        borderRadius: 999,
-                        border: 'none',
-                        backgroundColor: active ? tokens.primary : 'rgba(0,0,0,0.14)',
-                        color: active ? tokens.onPrimary : tokens.onPrimaryContainer,
-                        fontSize: '0.74rem',
-                        fontWeight: 800,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {item.subject}
-                      {item.personal_grade !== null ? `: ${formatPtBr(item.personal_grade, 1)}` : ''}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-              <div>
-                <div style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', opacity: 0.85 }}>
-                  {newGradeBanner.bimester}º Bimestre • Nova Nota
-                </div>
-                <div style={{ marginTop: 2 }}>
-                  <GradeRevealScore target={bannerGrade} phase="counting" size="hero" />
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
-                {bannerDiffClass !== null && (
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      padding: '4px 10px',
-                      borderRadius: 999,
-                      backgroundColor: 'rgba(0,0,0,0.14)',
-                      fontSize: '0.74rem',
-                      fontWeight: 800,
-                    }}
-                  >
-                    <Users size={12} /> Sala {formatPtBr(bannerClassAvg!, 1)} ({bannerDiffClass >= 0 ? '+' : ''}
-                    {formatPtBr(bannerDiffClass, 1)})
-                  </span>
-                )}
-                {bannerEvolution !== null && (
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      padding: '4px 10px',
-                      borderRadius: 999,
-                      backgroundColor: 'rgba(0,0,0,0.14)',
-                      fontSize: '0.74rem',
-                      fontWeight: 800,
-                    }}
-                  >
-                    {bannerEvolution >= 0 ? <TrendingUp size={13} /> : <TrendingDown size={13} />}
-                    Evolução: {formatPtBr(bannerPrevGrade!, 1)} → {formatPtBr(bannerGrade!, 1)} (
-                    {bannerEvolution >= 0 ? '+' : ''}
-                    {formatPtBr(bannerEvolution, 1)})
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Summary Metrics Grid: Média, Soma de Pontos / 24, Meta p/ Aprovação Direta, Total de Faltas */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-            gap: 10,
-            marginTop: 18,
-            marginBottom: 16,
-          }}
-        >
-          <MetricTile
-            label="Média Atual / Final"
-            value={analysis.personalAvg !== null ? analysis.personalAvg.toFixed(2) : 'Em curso'}
-            caption={`Sala (M.T.): ${analysis.classAvg !== null ? analysis.classAvg.toFixed(2) : '—'}`}
-            background={tokens.primaryContainer}
-            color={tokens.onPrimaryContainer}
-          />
-          <MetricTile
-            label="Pontos Acumulados"
-            value={
-              <>
-                {analysis.accumulatedPoints.toFixed(1)}{' '}
-                <span style={{ fontSize: '0.95rem', fontWeight: 600 }}>/ 24,0</span>
-              </>
-            }
-            caption={`Máximo anual: ${CTI_MAX_POINTS_TOTAL.toFixed(0)} pts`}
-            background={tokens.secondaryContainer}
-            color={tokens.onSecondaryContainer}
-          />
-          <MetricTile
-            label={
-              <>
-                <Target size={13} />
-                <span>Projeção (Média 6,0)</span>
-              </>
-            }
-            value={analysis.goalBadgeText}
-            caption={analysis.goalDetailText}
-            compactValue
-            background={
-              goalPositive
-                ? tokens.gradeSuccessContainer
-                : goalNegative
-                  ? tokens.errorContainer
-                  : tokens.gradeWarningContainer
-            }
-            color={goalColor}
-            captionColor={goalColor}
-          />
-          <MetricTile
-            label="Total de Faltas"
-            value={`${subject.results.totalAbsences} aulas`}
-            caption={
-              analysis.absenceSharePercent > 0
-                ? `${analysis.absenceSharePercent.toFixed(1)}% das suas faltas no ano`
-                : 'Nenhuma falta registrada'
-            }
-            background={tokens.surfaceContainerHigh}
-            color={tokens.onSurface}
-            borderColor={tokens.outlineVariant}
-            labelColor={tokens.onSurfaceVariant}
-            captionColor={tokens.onSurfaceVariant}
-          />
-        </div>
-
-        {/* Bimester Evolution Sparkline Chart */}
-        <SubjectEvolutionMiniChart
-          bimesters={subject.bimesters}
-          highlightBimester={newGradeBanner?.bimester ?? null}
-        />
-
-        {/* 4 Bimesters Segmented Breakdown */}
-        <div style={{ fontSize: '0.78rem', fontWeight: 800, color: tokens.primary, marginBottom: 10, textTransform: 'uppercase' }}>
-          Desempenho Detalhado nos 4 Bimestres (Sua Nota M.B. vs Média da Sala M.T.)
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {subject.bimesters.map((bi, idx) => {
-            const pGrade = bi.personal.grade;
-            const cGrade = bi.class.averageGrade;
-            const diff = pGrade !== null && cGrade !== null ? pGrade - cGrade : null;
-            const recCode = bi.personal.recoveryCode ?? 'NAC';
-            const recMsg = bi.personal.recoveryMessage ?? 'Não Aconteceu';
-            const isHighlightedNew = newGradeBanner?.bimester === bi.bimester;
-
-            return (
-              <ExpressiveSegmentedCard
-                key={bi.bimester}
-                index={idx}
-                total={subject.bimesters.length}
-                selected={isHighlightedNew}
-                style={{ padding: '16px 18px' }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    marginBottom: 10,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <Calendar size={18} color={tokens.primary} />
-                    <span style={{ fontFamily: 'Outfit, sans-serif', fontWeight: 800, fontSize: '1.05rem' }}>
-                      {bi.bimester}º Bimestre
-                    </span>
-                    {isHighlightedNew && (
-                      <span
-                        style={{
-                          padding: '2px 9px',
-                          borderRadius: 999,
-                          fontSize: '0.68rem',
-                          fontWeight: 800,
-                          backgroundColor: tokens.primary,
-                          color: tokens.onPrimary,
-                          letterSpacing: '0.03em',
-                        }}
-                      >
-                        NOVA NOTA
-                      </span>
-                    )}
-                    <span
-                      style={{
-                        padding: '2px 9px',
-                        borderRadius: 999,
-                        fontSize: '0.74rem',
-                        fontWeight: 700,
-                        backgroundColor: tokens.surfaceContainerHighest,
-                        color: tokens.onSurfaceVariant,
-                      }}
-                    >
-                      {bi.personal.absences} falta(s)
-                    </span>
-                  </div>
-
-                  {/* Recovery Status Chip */}
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '4px 11px',
-                      borderRadius: 999,
-                      fontSize: '0.75rem',
-                      fontWeight: 700,
-                      backgroundColor:
-                        recCode === 'SAT'
-                          ? tokens.gradeWarningContainer
-                          : recCode === 'INS' || recCode === 'NC'
-                            ? tokens.errorContainer
-                            : tokens.surfaceContainerHighest,
-                      color:
-                        recCode === 'SAT'
-                          ? tokens.onGradeWarningContainer
-                          : recCode === 'INS' || recCode === 'NC'
-                            ? tokens.onErrorContainer
-                            : tokens.onSurfaceVariant,
-                    }}
-                  >
-                    {recCode === 'SAT' ? (
-                      <CheckCircle2 size={14} />
-                    ) : recCode === 'INS' || recCode === 'NC' ? (
-                      <AlertTriangle size={14} />
-                    ) : null}
-                    <span>
-                      Rec: {recCode} ({recMsg})
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(3, 1fr)',
-                    gap: 8,
-                    marginBottom: 12,
-                  }}
-                >
-                  <div
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 14,
-                      backgroundColor: tokens.surfaceContainerLowest,
-                    }}
-                  >
-                    <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>Sua Nota (M.B.)</div>
-                    <div style={{ fontFamily: 'Outfit, sans-serif', fontSize: '1.25rem', fontWeight: 800 }}>
-                      {pGrade !== null ? pGrade.toFixed(1) : '—'}
-                      {bi.personal.recovery ? ' *' : ''}
-                    </div>
-                  </div>
-
-                  <div
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 14,
-                      backgroundColor: tokens.surfaceContainerLowest,
-                    }}
-                  >
-                    <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>Média Sala (M.T.)</div>
-                    <div style={{ fontFamily: 'Outfit, sans-serif', fontSize: '1.25rem', fontWeight: 800 }}>
-                      {cGrade !== null ? cGrade.toFixed(1) : '—'}
-                    </div>
-                  </div>
-
-                  <div
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 14,
-                      backgroundColor: tokens.surfaceContainerLowest,
-                    }}
-                  >
-                    <div style={{ fontSize: '0.7rem', color: tokens.onSurfaceVariant }}>Diferença vs Sala</div>
-                    <div
-                      style={{
-                        fontFamily: 'Outfit, sans-serif',
-                        fontSize: '1.25rem',
-                        fontWeight: 800,
-                        color:
-                          diff === null
-                            ? tokens.onSurfaceVariant
-                            : diff >= 0
-                              ? tokens.gradeSuccess
-                              : tokens.error,
-                      }}
-                    >
-                      {diff !== null ? `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}` : '—'}
-                    </div>
-                  </div>
-                </div>
-
-                <ExpressiveGradeCompareBar
-                  personalGrade={pGrade}
-                  classAverage={cGrade}
-                  isRecovered={bi.personal.recovery}
-                />
-              </ExpressiveSegmentedCard>
-            );
-          })}
-        </div>
-      </>
-      )}
-    </ExpressiveModal>
   );
 };

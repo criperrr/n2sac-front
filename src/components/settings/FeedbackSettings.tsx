@@ -296,6 +296,7 @@ export const FeedbackSettingsSection: React.FC<{
   return (
     <section
       id="settings-section-feedback"
+      className="nsac-settings-deferred-section"
       style={{
         display: 'flex',
         flexDirection: 'column',

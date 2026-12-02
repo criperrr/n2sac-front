@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useLayoutEffect, useRef, useSyncExternalStore, type RefObject } from 'react';
 
 /**
  * Software keyboard geometry, published as CSS variables on `<html>`:
@@ -35,7 +35,16 @@ function revealFocusedField(): void {
   if (!el || el === document.body) return;
   if (!el.matches('input, textarea, select, [contenteditable="true"]')) return;
   if (el.closest('[data-ime-managed]')) return;
-  window.requestAnimationFrame(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }));
+  window.requestAnimationFrame(() => {
+    const g = geometry;
+    if (g.total <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const visibleBottom = (g.vvTop || 0) + (g.vvHeight || window.innerHeight) - g.inset - 14;
+    // Only scroll if the keyboard actually covers the focused field; never push already-visible inputs upward.
+    if (rect.bottom > visibleBottom) {
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  });
 }
 
 export interface KeyboardGeometry {
@@ -163,4 +172,129 @@ export function isKeyboardAnimating(): boolean {
 /** Subscribes outside React (e.g. to keep a scroll position pinned every animation frame). */
 export function onKeyboardInsetChange(listener: Listener): () => void {
   return subscribe(listener);
+}
+
+/**
+ * Reads the resolved bottom safe-area inset (CSS px) already applied beneath a pinned bar
+ * (from `.nsac-chat-root`'s `padding-bottom: env(safe-area-inset-bottom, 0px)` or the typed
+ * `--nsac-safe-bottom` CSS property). Called once on mount and on viewport resize/orientation
+ * change — never inside per-frame keyboard animation ticks.
+ */
+function readSafeAreaBottom(bar: HTMLElement | null): number {
+  if (typeof window === 'undefined') return 0;
+  const parent = bar?.parentElement;
+  if (parent) {
+    const pb = parseFloat(window.getComputedStyle(parent).paddingBottom);
+    if (Number.isFinite(pb) && pb > 0) return pb;
+  }
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue('--nsac-safe-bottom').trim();
+  const parsed = parseFloat(raw);
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  return 0;
+}
+
+/**
+ * Generic keyboard pinning for bottom input bars (e.g. DM chat & classroom chat composers).
+ * Instead of resizing or pushing the entire app/page upward, the app stays fixed under the
+ * keyboard overlay and ONLY the pinned bar (plus optional companion floating overlays like
+ * scroll-to-bottom FABs / notice banners) translates above the keyboard on the GPU compositor,
+ * while the companion scroll container gets matching bottom padding so the latest messages
+ * remain visible above the bar.
+ *
+ * When `g.inset > 0`, the bottom safe-area inset already offsetting the bar from the screen
+ * bottom is subtracted (clamped `>= 0`) so there is no ~24px empty chin above the keyboard.
+ */
+export function useKeyboardPinnedBar(
+  barRef: RefObject<HTMLElement | null>,
+  scrollRef?: RefObject<HTMLElement | null>,
+  stickRef?: RefObject<boolean>,
+  extraPinnedRefs?: ReadonlyArray<RefObject<HTMLElement | null>>
+): void {
+  const extraRefsRef = useRef(extraPinnedRefs);
+  extraRefsRef.current = extraPinnedRefs;
+
+  useLayoutEffect(() => {
+    let pendingRaf = 0;
+    let measuredBar = false;
+    let safeBottom = 0;
+
+    const refreshSafeBottom = () => {
+      const bar = barRef.current;
+      safeBottom = readSafeAreaBottom(bar);
+      if (bar) measuredBar = true;
+    };
+
+    const applyNow = () => {
+      pendingRaf = 0;
+      const bar = barRef.current;
+      if (bar && !measuredBar) {
+        refreshSafeBottom();
+      }
+      const g = getKeyboardGeometry();
+      const offset = g.inset > 0 ? Math.max(0, Math.round((g.inset - safeBottom) * 10) / 10) : 0;
+      const transform = offset > 0 ? `translate3d(0, ${-offset}px, 0)` : '';
+      const willChange = keyboardAnimating || offset > 0 ? 'transform' : '';
+
+      if (bar) {
+        bar.style.transform = transform;
+        bar.style.willChange = willChange;
+      }
+      const extras = extraRefsRef.current;
+      if (extras) {
+        for (let i = 0; i < extras.length; i += 1) {
+          const el = extras[i]?.current;
+          if (el) {
+            el.style.transform = transform;
+            el.style.willChange = willChange;
+          }
+        }
+      }
+      const list = scrollRef?.current;
+      if (list) {
+        list.style.paddingBottom = offset > 0 ? `${offset}px` : '';
+        if (stickRef?.current) {
+          list.scrollTop = list.scrollHeight;
+        }
+      }
+    };
+
+    const schedule = () => {
+      if (!pendingRaf) pendingRaf = requestAnimationFrame(applyNow);
+    };
+
+    const onViewportChange = () => {
+      refreshSafeBottom();
+      schedule();
+    };
+
+    refreshSafeBottom();
+    applyNow();
+    const off = onKeyboardInsetChange(schedule);
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('orientationchange', onViewportChange);
+
+    return () => {
+      off();
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('orientationchange', onViewportChange);
+      if (pendingRaf) cancelAnimationFrame(pendingRaf);
+      const bar = barRef.current;
+      if (bar) {
+        bar.style.transform = '';
+        bar.style.willChange = '';
+      }
+      const extras = extraRefsRef.current;
+      if (extras) {
+        for (let i = 0; i < extras.length; i += 1) {
+          const el = extras[i]?.current;
+          if (el) {
+            el.style.transform = '';
+            el.style.willChange = '';
+          }
+        }
+      }
+      const list = scrollRef?.current;
+      if (list) list.style.paddingBottom = '';
+    };
+  }, [barRef, scrollRef, stickRef]);
 }

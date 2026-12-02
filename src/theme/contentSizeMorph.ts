@@ -52,13 +52,40 @@ export interface MorphSize {
   h: number;
 }
 
+interface ActiveSizeMorph {
+  anim: Animation;
+  prevOverflow: string;
+  prevHeight: string;
+}
+
+const activeElementMorphs = new WeakMap<HTMLElement, ActiveSizeMorph>();
+
+function isLowEndDevice(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+}
+
+function cancelActiveElementMorph(el: HTMLElement): void {
+  const existing = activeElementMorphs.get(el);
+  if (!existing) return;
+  activeElementMorphs.delete(el);
+  existing.anim.onfinish = null;
+  existing.anim.oncancel = null;
+  existing.anim.cancel();
+  el.style.overflow = existing.prevOverflow;
+  el.style.height = existing.prevHeight;
+}
+
 /**
  * Targeted M3 Expressive size-morph animation (same spring as `installContentSizeMorph`)
  * for individual elements inside `[data-no-size-morph]` subtrees (such as an edited chat
  * message bubble), avoiding global ResizeObserver overhead on 80+ list items.
  */
 export function animateElementSizeMorph(el: HTMLElement, from: MorphSize, to: MorphSize): Animation | null {
-  if (prefersReducedMotion()) return null;
+  // Always cancel any in-flight morph and restore its original overflow/height first so
+  // rapid re-triggers and reduced-motion/low-end fast paths never leak `overflow: hidden` or `height`.
+  cancelActiveElementMorph(el);
+
+  if (prefersReducedMotion() || isLowEndDevice()) return null;
   const dw = Math.abs(to.w - from.w) >= 1;
   const dh = Math.abs(to.h - from.h) >= 1;
   if (!dw && !dh) return null;
@@ -81,10 +108,16 @@ export function animateElementSizeMorph(el: HTMLElement, from: MorphSize, to: Mo
   }
 
   const prevOverflow = el.style.overflow;
+  const prevHeight = el.style.height;
   el.style.overflow = 'hidden';
   const anim = el.animate([startFrame, endFrame], { duration: timing.duration, easing: timing.easing });
+  const entry: ActiveSizeMorph = { anim, prevOverflow, prevHeight };
+  activeElementMorphs.set(el, entry);
   const restore = () => {
-    el.style.overflow = prevOverflow;
+    if (activeElementMorphs.get(el) !== entry) return;
+    activeElementMorphs.delete(el);
+    el.style.overflow = entry.prevOverflow;
+    el.style.height = entry.prevHeight;
   };
   anim.onfinish = restore;
   anim.oncancel = restore;
@@ -317,7 +350,7 @@ export function installContentSizeMorph(root: HTMLElement = document.body): void
       if (!target.isConnected) continue;
       starts.add(target);
     }
-    if (starts.size === 0 || prefersReducedMotion()) return;
+    if (starts.size === 0 || prefersReducedMotion() || isLowEndDevice()) return;
 
     const now = performance.now();
     const viewportCap = window.innerHeight * MAX_VIEWPORT_FRACTION;

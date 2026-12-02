@@ -2,6 +2,7 @@ import React, { startTransition, useCallback, useEffect, useMemo, useRef, useSta
 import { PeerComparisonContent, type ComparisonSide } from '../components/PeerComparisonPanel';
 import { ClassroomRankingView } from '../components/ClassroomRankingView';
 import { ProfileAvatar } from '../components/profile/ProfileAvatar';
+import { prewarmPublicProfiles } from '../components/profile/ProfileViewer';
 import { PrivacyToggle } from '../components/PrivacyToggle';
 import { StudentSearch } from '../components/social/StudentSearch';
 import { shapePaths } from '../components/expressive/ShapeMorph';
@@ -57,7 +58,7 @@ import type {
   RankingSortBy,
 } from '../api/types';
 import { useM3Theme } from '../theme/ThemeContext';
-import { harmonizeRoleBadgeColors } from '../theme/materialYou';
+import { harmonizeRoleBadgeColors, type M3ColorTokens } from '../theme/materialYou';
 import {
   EnhancedConnectedButtonGroup,
   EnhancedMorphButton,
@@ -68,9 +69,472 @@ import {
 import { MorphingLoadingState } from '../components/expressive/ShapeMorph';
 import { RankingTransparencyModal } from '../components/TransparencyModal';
 
-const INITIAL_ROWS = 12;
-const ROWS_PER_IDLE = 24;
+const INITIAL_ROWS_DEFAULT = 10;
+const INITIAL_ROWS_LOW_END = 6;
+const ROWS_PER_IDLE = 16;
 const SUBJECT_SEARCH_DEBOUNCE_MS = 280;
+
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
+const roleBadgeColorCache = new Map<string, ReturnType<typeof harmonizeRoleBadgeColors>>();
+function getCachedRoleBadgeColors(
+  colorHex: string,
+  seedHex: string,
+  isDark: boolean,
+  isMaterialYou: boolean
+): ReturnType<typeof harmonizeRoleBadgeColors> {
+  const key = `${colorHex}|${seedHex}|${isDark ? 1 : 0}|${isMaterialYou ? 1 : 0}`;
+  let hit = roleBadgeColorCache.get(key);
+  if (!hit) {
+    hit = harmonizeRoleBadgeColors(colorHex, seedHex, isDark, isMaterialYou);
+    if (roleBadgeColorCache.size > 256) roleBadgeColorCache.clear();
+    roleBadgeColorCache.set(key, hit);
+  }
+  return hit;
+}
+
+const MetricValue: React.FC<{
+  value: number;
+  decimals?: number;
+  prefix?: string;
+  showPlusSign?: boolean;
+  animate: boolean;
+}> = ({ value, decimals = 2, prefix = '', showPlusSign = false, animate }) => {
+  if (animate) {
+    return <RevealNumber value={value} decimals={decimals} prefix={prefix} showPlusSign={showPlusSign} />;
+  }
+  const sign = showPlusSign && value > 0.01 ? '+' : '';
+  return (
+    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+      {`${prefix}${sign}${value.toFixed(decimals)}`}
+    </span>
+  );
+};
+
+interface LeaderboardRowProps {
+  entry: LeaderboardEntry;
+  index: number;
+  total: number;
+  selected: boolean;
+  activeSortBy: RankingSortBy;
+  scope: RankingScope;
+  expectedSubjectsCount?: number | null;
+  tokens: M3ColorTokens;
+  isMaterialYou: boolean;
+  effectiveSeedHex: string;
+  effectiveIsDark: boolean;
+  animateNumber: boolean;
+  disableCardAnim: boolean;
+  onTogglePeer: (accountId: number) => void;
+  onSelectPeer: (accountId: number) => void;
+}
+
+const LeaderboardRow = React.memo<LeaderboardRowProps>(
+  ({
+    entry,
+    index,
+    total,
+    selected,
+    activeSortBy,
+    scope,
+    expectedSubjectsCount,
+    tokens,
+    isMaterialYou,
+    effectiveSeedHex,
+    effectiveIsDark,
+    animateNumber,
+    disableCardAnim,
+    onTogglePeer,
+    onSelectPeer,
+  }) => {
+    const profileProp = useMemo(
+      () => ({
+        accountId: entry.account_id,
+        label: entry.display_label,
+        avatarUrl: entry.avatar_url,
+        classCode: entry.class_code,
+        rank: entry.rank,
+        average: entry.personal_average,
+        onCompare: entry.is_me ? undefined : () => onSelectPeer(entry.account_id),
+        canOpen: entry.has_public_profile,
+      }),
+      [
+        entry.account_id,
+        entry.display_label,
+        entry.avatar_url,
+        entry.class_code,
+        entry.rank,
+        entry.personal_average,
+        entry.is_me,
+        entry.has_public_profile,
+        onSelectPeer,
+      ]
+    );
+
+    const handleCardClick = useMemo(
+      () => (entry.is_me ? undefined : () => onTogglePeer(entry.account_id)),
+      [entry.is_me, entry.account_id, onTogglePeer]
+    );
+
+    const cardStyle = useMemo<React.CSSProperties>(() => {
+      const base: React.CSSProperties =
+        entry.rank === 1
+          ? {
+              padding: '14px 18px',
+              backgroundImage: `linear-gradient(120deg, ${tokens.gradeWarningContainer}, ${tokens.surfaceContainerLow} 62%)`,
+              border: `1px solid ${tokens.gradeWarning}`,
+              boxShadow: `0 8px 22px -14px ${tokens.gradeWarning}`,
+            }
+          : {
+              padding: '14px 18px',
+            };
+      if (index >= 3) {
+        base.contentVisibility = 'auto';
+        base.containIntrinsicSize = 'auto 82px';
+      }
+      if (disableCardAnim) {
+        base.animation = 'none';
+      }
+      return base;
+    }, [entry.rank, index, disableCardAnim, tokens.gradeWarningContainer, tokens.surfaceContainerLow, tokens.gradeWarning]);
+
+    const metricNode = (() => {
+      switch (activeSortBy) {
+        case 'delta_vs_class': {
+          const deltaColor =
+            entry.delta_vs_class > 0.05
+              ? tokens.gradeSuccess
+              : entry.delta_vs_class < -0.05
+                ? tokens.error
+                : tokens.primary;
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                vs. Sala
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: deltaColor }}>
+                <MetricValue value={entry.delta_vs_class} decimals={2} showPlusSign animate={animateNumber} />
+              </div>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                Média {entry.personal_average.toFixed(2)}
+              </div>
+            </div>
+          );
+        }
+        case 'momentum': {
+          const mom = entry.momentum_delta ?? null;
+          const momColor =
+            mom === null
+              ? tokens.onSurfaceVariant
+              : mom > 0.05
+                ? tokens.gradeSuccess
+                : mom < -0.05
+                  ? tokens.error
+                  : tokens.primary;
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Evolução
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: momColor }}>
+                {mom !== null ? (
+                  <MetricValue value={mom} decimals={2} showPlusSign animate={animateNumber} />
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                Média {entry.personal_average.toFixed(2)}
+              </div>
+            </div>
+          );
+        }
+        case 'consistency': {
+          const std = entry.consistency_stddev ?? null;
+          const cScore = entry.consistency_score ?? null;
+          if (cScore !== null) {
+            const clamped = Math.max(0, Math.min(10, cScore));
+            return (
+              <div style={{ textAlign: 'right' }}>
+                <div
+                  title="Índice de constância CARA de 0,00 a 10,00 (sempre decrescente; subir qualquer nota melhora o índice)"
+                  style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+                >
+                  Índice
+                </div>
+                <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                  <MetricValue value={clamped} decimals={2} animate={animateNumber} />
+                </div>
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  {std !== null ? `±${std.toFixed(2)} • ` : ''}Média {entry.personal_average.toFixed(2)}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Desvio
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
+                {std !== null ? <MetricValue value={std} decimals={2} prefix="±" animate={animateNumber} /> : '—'}
+              </div>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                Média {entry.personal_average.toFixed(2)}
+              </div>
+            </div>
+          );
+        }
+        case 'raw_average':
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div
+                title="Média aritmética bruta das notas do aluno no recorte selecionado (sem calibração entre turmas)"
+                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+              >
+                Média Bruta
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                <MetricValue value={entry.personal_average} decimals={2} animate={animateNumber} />
+              </div>
+              {entry.calibrated_score != null && (
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  Score CTI {Math.max(0, Math.min(10, entry.calibrated_score)).toFixed(2)}
+                </div>
+              )}
+            </div>
+          );
+        case 'personal_average':
+        default:
+          if (entry.calibrated_score != null) {
+            const clamped = Math.max(0, Math.min(10, entry.calibrated_score));
+            return (
+              <div style={{ textAlign: 'right' }}>
+                <div
+                  title="Score CTI de 0,00 a 10,00: sua média ajustada pela dificuldade oficial (M.T.) da sua turma para comparar cursos diferentes com justiça"
+                  style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+                >
+                  Score CTI
+                </div>
+                <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                  <MetricValue value={clamped} decimals={2} animate={animateNumber} />
+                </div>
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  Média {entry.personal_average.toFixed(2)}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Média
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
+                <MetricValue value={entry.personal_average} decimals={2} animate={animateNumber} />
+              </div>
+            </div>
+          );
+      }
+    })();
+
+    return (
+      <ExpressiveSegmentedCard
+        index={index}
+        total={total}
+        selected={entry.is_me || selected}
+        onClick={handleCardClick}
+        style={cardStyle}
+      >
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 200px' }}>
+            {entry.rank === 1 ? (
+              <span style={{ position: 'relative', display: 'inline-flex', padding: 4, flexShrink: 0 }}>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 100 100"
+                  className="n2sac-crown-halo"
+                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                >
+                  <path d={CROWN_HALO_PATH} fill={tokens.gradeWarning} opacity={0.38} />
+                </svg>
+                <ProfileAvatar
+                  name={entry.display_label}
+                  image={entry.avatar_url}
+                  size={42}
+                  rank={1}
+                  highlight={entry.is_me}
+                  profile={profileProp}
+                />
+              </span>
+            ) : (
+              <ProfileAvatar
+                name={entry.display_label}
+                image={entry.avatar_url}
+                size={42}
+                rank={entry.rank}
+                highlight={entry.is_me}
+                profile={profileProp}
+              />
+            )}
+            <div style={{ minWidth: 0 }}>
+              {entry.rank === 1 && (
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    marginBottom: 2,
+                    fontSize: '0.66rem',
+                    fontWeight: 800,
+                    letterSpacing: '0.07em',
+                    textTransform: 'uppercase',
+                    color: tokens.gradeWarning,
+                  }}
+                >
+                  <Crown size={12} strokeWidth={2.6} />{' '}
+                  {crownLabelForSort(activeSortBy, entry.calibrated_score != null)}
+                </div>
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 700, fontSize: '0.96rem' }}>
+                  {entry.display_label}
+                </span>
+                <span
+                  style={{
+                    padding: '2px 7px',
+                    borderRadius: isMaterialYou ? 999 : 6,
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    backgroundColor: tokens.surfaceContainerHighest,
+                    color: tokens.onSurfaceVariant,
+                  }}
+                >
+                  {entry.class_code}
+                </span>
+                {entry.is_tied && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.surfaceContainerHighest,
+                      color: tokens.onSurfaceVariant,
+                    }}
+                  >
+                    Empate
+                  </span>
+                )}
+                {entry.is_provisional && (
+                  <span
+                    title="Participante ainda com poucas disciplinas lançadas neste escopo"
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.gradeWarningContainer,
+                      color: tokens.onGradeWarningContainer,
+                    }}
+                  >
+                    Parcial ({entry.subjects_count}
+                    {expectedSubjectsCount ? `/${expectedSubjectsCount}` : ''} mat.)
+                  </span>
+                )}
+                {entry.is_friend && scope !== 'friends' && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.tertiaryContainer,
+                      color: tokens.onTertiaryContainer,
+                    }}
+                  >
+                    Amigo
+                  </span>
+                )}
+                {entry.tags &&
+                  entry.tags.slice(0, 2).map((tag) => {
+                    const badgeColors = getCachedRoleBadgeColors(
+                      tag.color_hex,
+                      effectiveSeedHex,
+                      effectiveIsDark,
+                      isMaterialYou
+                    );
+                    return (
+                      <span
+                        key={tag.slug}
+                        title={tag.description}
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: isMaterialYou ? 999 : 6,
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          letterSpacing: '0.01em',
+                          backgroundColor: badgeColors.bg,
+                          color: badgeColors.fg,
+                          border: `1px solid ${badgeColors.border}`,
+                        }}
+                      >
+                        {tag.label}
+                      </span>
+                    );
+                  })}
+                {entry.is_me && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.7rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.primaryContainer,
+                      color: tokens.onPrimaryContainer,
+                    }}
+                  >
+                    Você
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant, marginTop: 2 }}>
+                {entry.subjects_count} matérias • {entry.total_absences} faltas •{' '}
+                {entry.delta_vs_class >= 0 ? '+' : ''}
+                {entry.delta_vs_class.toFixed(2)} vs sala
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            {metricNode}
+            {!entry.is_me && (
+              <div onClick={(event) => event.stopPropagation()}>
+                <EnhancedMorphButton
+                  size="sm"
+                  variant={selected ? 'filled' : 'tonal'}
+                  icon={<Swords size={13} />}
+                  onClick={() => onSelectPeer(entry.account_id)}
+                >
+                  Comparar
+                </EnhancedMorphButton>
+              </div>
+            )}
+          </div>
+        </div>
+      </ExpressiveSegmentedCard>
+    );
+  }
+);
 
 function prefsEqual(a: RankingPreferences | null, b: RankingPreferences | null): boolean {
   if (a === b) return true;
@@ -165,7 +629,7 @@ export const RankingScreen: React.FC<{
   refreshSignal = 0,
   onRefreshingChange,
 }) => {
-  const { tokens, isMaterialYou, effectiveSeedHex, effectiveIsDark } = useM3Theme();
+  const { tokens, isMaterialYou, effectiveSeedHex, effectiveIsDark, effectiveIsAmoled } = useM3Theme();
   const [rankingMode, setRankingMode] = useState<'students' | 'classrooms'>('students');
   const [scope, setScope] = useState<RankingScope>('class');
   const [sortBy, setSortBy] = useState<RankingSortBy>('personal_average');
@@ -194,7 +658,33 @@ export const RankingScreen: React.FC<{
   const [isMobile, setIsMobile] = useState(
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
+  const lowEnd = isLowEndDevice();
+  const initialRows = lowEnd ? INITIAL_ROWS_LOW_END : INITIAL_ROWS_DEFAULT;
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [mobileSearchMounted, setMobileSearchMounted] = useState(false);
+  const [mobileSearchAnimOpen, setMobileSearchAnimOpen] = useState(false);
+
+  useEffect(() => {
+    if (mobileSearchOpen) {
+      setMobileSearchMounted(true);
+      if (lowEnd) {
+        setMobileSearchAnimOpen(true);
+        return;
+      }
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setMobileSearchAnimOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setMobileSearchAnimOpen(false);
+    if (lowEnd) {
+      setMobileSearchMounted(false);
+    }
+  }, [mobileSearchOpen, lowEnd]);
 
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth < 768);
@@ -289,6 +779,35 @@ export const RankingScreen: React.FC<{
     return () => controller.abort();
   }, [token, scope, sortBy, commonOnly, selectedYear, bimester, debouncedSubject, refreshNonce]);
 
+  // Pre-warm top visible classmates' profiles & adaptive Monet tokens off-thread (`monetWorker`)
+  // in idle time so even the very first tap on any profile opens in 0ms.
+  useEffect(() => {
+    const entries = data?.leaderboard;
+    if (!entries || entries.length === 0) return;
+    const ids = entries
+      .filter((e) => !e.is_me && e.has_public_profile)
+      .slice(0, 12)
+      .map((e) => e.account_id);
+    if (ids.length === 0) return;
+    let idleHandle: number | null = null;
+    const timer = window.setTimeout(() => {
+      const run = () => {
+        void prewarmPublicProfiles(token, ids, effectiveIsDark, effectiveIsAmoled);
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        idleHandle = window.requestIdleCallback(run, { timeout: 1500 });
+      } else {
+        run();
+      }
+    }, 700);
+    return () => {
+      window.clearTimeout(timer);
+      if (idleHandle !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleHandle);
+      }
+    };
+  }, [token, data?.leaderboard, effectiveIsDark, effectiveIsAmoled]);
+
   // 2. Peer comparison fetch: uses lightweight `/api/v1/compare/peer/:id` with module-level SWR cache.
   // Closing the modal (`selectedPeerId === null`) triggers ZERO network requests.
   useEffect(() => {
@@ -336,32 +855,43 @@ export const RankingScreen: React.FC<{
     return () => controller.abort();
   }, [token, scope, commonOnly, selectedYear, bimester, debouncedSubject, selectedPeerId, refreshNonce]);
 
-  // Progressive list: the first rows render with the screen, the rest in idle time.
-  // Keyed by filter params (not `data`) so opening a peer comparison never tears down and
-  // remounts the entire leaderboard behind the modal.
-  const [renderCount, setRenderCount] = useState(INITIAL_ROWS);
+  // Progressive list: render top visible rows on frame 0, then flush remaining rows
+  // after the tab transition settles via idle chunks wrapped in startTransition.
+  const [renderCount, setRenderCount] = useState(initialRows);
   const total = data?.leaderboard.length ?? 0;
   const leaderboardKey = `${scope}:${sortBy}:${String(commonOnly)}:${String(selectedYear)}:${bimester}:${debouncedSubject}`;
   useEffect(() => {
-    setRenderCount(INITIAL_ROWS);
-    if (total <= INITIAL_ROWS) return;
+    setRenderCount(initialRows);
+    if (total <= initialRows) return;
+    let cancelled = false;
     let handle = 0;
     const idle = (cb: () => void) =>
-      'requestIdleCallback' in window
+      typeof window.requestIdleCallback === 'function'
         ? window.requestIdleCallback(cb, { timeout: 300 })
-        : (window as Window).setTimeout(cb, 60);
+        : window.setTimeout(cb, 64);
     const cancel = (h: number) =>
-      'cancelIdleCallback' in window ? window.cancelIdleCallback(h) : (window as Window).clearTimeout(h);
+      typeof window.cancelIdleCallback === 'function'
+        ? window.cancelIdleCallback(h)
+        : window.clearTimeout(h);
     const grow = () => {
-      setRenderCount((n) => {
-        const next = Math.min(total, n + ROWS_PER_IDLE);
-        if (next < total) handle = idle(grow);
-        return next;
+      if (cancelled) return;
+      startTransition(() => {
+        setRenderCount((n) => {
+          const next = Math.min(total, n + ROWS_PER_IDLE);
+          if (next < total) handle = idle(grow);
+          return next;
+        });
       });
     };
-    handle = idle(grow);
-    return () => cancel(handle);
-  }, [leaderboardKey, total]);
+    const settleTimer = window.setTimeout(() => {
+      if (!cancelled) handle = idle(grow);
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(settleTimer);
+      if (handle) cancel(handle);
+    };
+  }, [leaderboardKey, total, initialRows]);
 
   const effectivePrefs = data?.my_preferences ?? preferences;
   const optedIn = effectivePrefs?.opted_in ?? false;
@@ -407,18 +937,15 @@ export const RankingScreen: React.FC<{
     setSelectedPeerId(null);
   }, []);
 
-  /** Profile opened from an avatar: shows rank/average at once and offers "Comparar". */
-  const profilePreview = (entry: LeaderboardEntry) => ({
-    accountId: entry.account_id,
-    label: entry.display_label,
-    avatarUrl: entry.avatar_url,
-    classCode: entry.class_code,
-    rank: entry.rank,
-    average: entry.personal_average,
-    onCompare: entry.is_me ? undefined : () => setSelectedPeerId(entry.account_id),
-  });
+  const handleTogglePeer = useCallback((peerAccountId: number) => {
+    setSelectedPeerId((prev) => (prev === peerAccountId ? null : peerAccountId));
+  }, []);
 
-  const ownProfile = loadCachedUserProfile(accountId);
+  const handleSelectPeer = useCallback((peerAccountId: number) => {
+    setSelectedPeerId(peerAccountId);
+  }, []);
+
+  const ownProfile = useMemo(() => loadCachedUserProfile(accountId), [accountId]);
   const meSide: ComparisonSide = data?.my_entry
     ? sideFromEntry(data.my_entry)
     : {
@@ -473,142 +1000,10 @@ export const RankingScreen: React.FC<{
       ? (rawBenchmark?.leader_target_average ?? null)
       : null;
   const nerdStats = rawBenchmark?.nerd_stats ?? null;
-
-  const renderPrimaryMetric = (entry: LeaderboardEntry) => {
-    switch (activeSortBy) {
-      case 'delta_vs_class': {
-        const deltaColor =
-          entry.delta_vs_class > 0.05
-            ? tokens.gradeSuccess
-            : entry.delta_vs_class < -0.05
-              ? tokens.error
-              : tokens.primary;
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              vs. Sala
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: deltaColor }}>
-              <RevealNumber value={entry.delta_vs_class} decimals={2} showPlusSign />
-            </div>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-              Média {entry.personal_average.toFixed(2)}
-            </div>
-          </div>
-        );
-      }
-      case 'momentum': {
-        const mom = entry.momentum_delta ?? null;
-        const momColor =
-          mom === null
-            ? tokens.onSurfaceVariant
-            : mom > 0.05
-              ? tokens.gradeSuccess
-              : mom < -0.05
-                ? tokens.error
-                : tokens.primary;
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Evolução
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: momColor }}>
-              {mom !== null ? <RevealNumber value={mom} decimals={2} showPlusSign /> : '—'}
-            </div>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-              Média {entry.personal_average.toFixed(2)}
-            </div>
-          </div>
-        );
-      }
-      case 'consistency': {
-        const std = entry.consistency_stddev ?? null;
-        const cScore = entry.consistency_score ?? null;
-        if (cScore !== null) {
-          const clamped = Math.max(0, Math.min(10, cScore));
-          return (
-            <div style={{ textAlign: 'right' }}>
-              <div
-                title="Índice de constância CARA de 0,00 a 10,00 (sempre decrescente; subir qualquer nota melhora o índice)"
-                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-              >
-                Índice
-              </div>
-              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-                <RevealNumber value={clamped} decimals={2} />
-              </div>
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                {std !== null ? `±${std.toFixed(2)} • ` : ''}Média {entry.personal_average.toFixed(2)}
-              </div>
-            </div>
-          );
-        }
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Desvio
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
-              {std !== null ? <RevealNumber value={std} decimals={2} prefix="±" /> : '—'}
-            </div>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-              Média {entry.personal_average.toFixed(2)}
-            </div>
-          </div>
-        );
-      }
-      case 'raw_average':
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div
-              title="Média aritmética bruta das notas do aluno no recorte selecionado (sem calibração entre turmas)"
-              style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-            >
-              Média Bruta
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-              <RevealNumber value={entry.personal_average} decimals={2} />
-            </div>
-            {entry.calibrated_score != null && (
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                Score CTI {Math.max(0, Math.min(10, entry.calibrated_score)).toFixed(2)}
-              </div>
-            )}
-          </div>
-        );
-      case 'personal_average':
-      default:
-        if (entry.calibrated_score != null) {
-          const clamped = Math.max(0, Math.min(10, entry.calibrated_score));
-          return (
-            <div style={{ textAlign: 'right' }}>
-              <div
-                title="Score CTI de 0,00 a 10,00: sua média ajustada pela dificuldade oficial (M.T.) da sua turma para comparar cursos diferentes com justiça"
-                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-              >
-                Score CTI
-              </div>
-              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-                <RevealNumber value={clamped} decimals={2} />
-              </div>
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                Média {entry.personal_average.toFixed(2)}
-              </div>
-            </div>
-          );
-        }
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Média
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
-              <RevealNumber value={entry.personal_average} decimals={2} />
-            </div>
-          </div>
-        );
-    }
-  };
+  const hasCalibratedScore = useMemo(
+    () => data?.leaderboard?.some((e) => e.calibrated_score != null) ?? false,
+    [data?.leaderboard]
+  );
 
   return (
     <div
@@ -858,9 +1253,15 @@ export const RankingScreen: React.FC<{
                   className={`nsac-chevron-spin${mobileSearchOpen ? ' is-open' : ''}`}
                 />
               </button>
+              {mobileSearchMounted && (
               <div
                 data-no-size-morph
-                className={`nsac-collapse${mobileSearchOpen ? ' is-open' : ''}`}
+                className={`nsac-collapse${mobileSearchAnimOpen ? ' is-open' : ''}`}
+                onTransitionEnd={(e) => {
+                  if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !mobileSearchOpen) {
+                    setMobileSearchMounted(false);
+                  }
+                }}
               >
                 <div className="nsac-collapse-inner">
                   <div style={{ paddingTop: 8 }}>
@@ -868,6 +1269,7 @@ export const RankingScreen: React.FC<{
                   </div>
                 </div>
               </div>
+              )}
             </>
           ) : (
             <>
@@ -1612,8 +2014,7 @@ export const RankingScreen: React.FC<{
       )}
 
       {/* Highlighted, concise Score CTI (0–10) explainer in multi-class mode */}
-      {activeSortBy === 'personal_average' &&
-        (data?.leaderboard?.some((e) => e.calibrated_score != null) ?? false) && (
+      {activeSortBy === 'personal_average' && hasCalibratedScore && (
           <section
             data-no-size-morph
             style={{
@@ -2117,214 +2518,24 @@ export const RankingScreen: React.FC<{
           </div>
         ) : (
           data.leaderboard.slice(0, renderCount).map((entry, idx) => (
-            <ExpressiveSegmentedCard
+            <LeaderboardRow
               key={entry.account_id}
+              entry={entry}
               index={idx}
               total={data.leaderboard.length}
-              selected={entry.is_me || selectedPeerId === entry.account_id}
-              onClick={
-                !entry.is_me
-                  ? () => setSelectedPeerId((prev) => (prev === entry.account_id ? null : entry.account_id))
-                  : undefined
-              }
-              style={
-                entry.rank === 1
-                  ? {
-                      padding: '14px 18px',
-                      backgroundImage: `linear-gradient(120deg, ${tokens.gradeWarningContainer}, ${tokens.surfaceContainerLow} 62%)`,
-                      border: `1px solid ${tokens.gradeWarning}`,
-                      boxShadow: `0 8px 22px -14px ${tokens.gradeWarning}`,
-                    }
-                  : {
-                      padding: '14px 18px',
-                    }
-              }
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 200px' }}>
-                  {entry.rank === 1 ? (
-                    <span style={{ position: 'relative', display: 'inline-flex', padding: 4, flexShrink: 0 }}>
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 100 100"
-                        className="n2sac-crown-halo"
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-                      >
-                        <path d={CROWN_HALO_PATH} fill={tokens.gradeWarning} opacity={0.38} />
-                      </svg>
-                      <ProfileAvatar
-                        name={entry.display_label}
-                        image={entry.avatar_url}
-                        size={42}
-                        rank={1}
-                        highlight={entry.is_me}
-                        profile={{ ...profilePreview(entry), canOpen: entry.has_public_profile }}
-                      />
-                    </span>
-                  ) : (
-                    <ProfileAvatar
-                      name={entry.display_label}
-                      image={entry.avatar_url}
-                      size={42}
-                      rank={entry.rank}
-                      highlight={entry.is_me}
-                      profile={{ ...profilePreview(entry), canOpen: entry.has_public_profile }}
-                    />
-                  )}
-                  <div style={{ minWidth: 0 }}>
-                    {entry.rank === 1 && (
-                      <div
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          marginBottom: 2,
-                          fontSize: '0.66rem',
-                          fontWeight: 800,
-                          letterSpacing: '0.07em',
-                          textTransform: 'uppercase',
-                          color: tokens.gradeWarning,
-                        }}
-                      >
-                        <Crown size={12} strokeWidth={2.6} />{' '}
-                        {crownLabelForSort(activeSortBy, entry.calibrated_score != null)}
-                      </div>
-                    )}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontWeight: 700, fontSize: '0.96rem' }}>
-                        {entry.display_label}
-                      </span>
-                      <span
-                        style={{
-                          padding: '2px 7px',
-                          borderRadius: isMaterialYou ? 999 : 6,
-                          fontSize: '0.7rem',
-                          fontWeight: 700,
-                          backgroundColor: tokens.surfaceContainerHighest,
-                          color: tokens.onSurfaceVariant,
-                        }}
-                      >
-                        {entry.class_code}
-                      </span>
-                      {entry.is_tied && (
-                        <span
-                          style={{
-                            padding: '2px 7px',
-                            borderRadius: isMaterialYou ? 999 : 6,
-                            fontSize: '0.68rem',
-                            fontWeight: 700,
-                            backgroundColor: tokens.surfaceContainerHighest,
-                            color: tokens.onSurfaceVariant,
-                          }}
-                        >
-                          Empate
-                        </span>
-                      )}
-                      {entry.is_provisional && (
-                        <span
-                          title="Participante ainda com poucas disciplinas lançadas neste escopo"
-                          style={{
-                            padding: '2px 7px',
-                            borderRadius: isMaterialYou ? 999 : 6,
-                            fontSize: '0.68rem',
-                            fontWeight: 700,
-                            backgroundColor: tokens.gradeWarningContainer,
-                            color: tokens.onGradeWarningContainer,
-                          }}
-                        >
-                          Parcial ({entry.subjects_count}
-                          {data.expected_subjects_count ? `/${data.expected_subjects_count}` : ''} mat.)
-                        </span>
-                      )}
-                      {entry.is_friend && scope !== 'friends' && (
-                        <span
-                          style={{
-                            padding: '2px 7px',
-                            borderRadius: isMaterialYou ? 999 : 6,
-                            fontSize: '0.68rem',
-                            fontWeight: 700,
-                            backgroundColor: tokens.tertiaryContainer,
-                            color: tokens.onTertiaryContainer,
-                          }}
-                        >
-                          Amigo
-                        </span>
-                      )}
-                      {entry.tags &&
-                        entry.tags.slice(0, 2).map((tag) => {
-                          const badgeColors = harmonizeRoleBadgeColors(
-                            tag.color_hex,
-                            effectiveSeedHex,
-                            effectiveIsDark,
-                            isMaterialYou
-                          );
-                          return (
-                            <span
-                              key={tag.slug}
-                              title={tag.description}
-                              style={{
-                                padding: '2px 8px',
-                                borderRadius: isMaterialYou ? 999 : 6,
-                                fontSize: '0.68rem',
-                                fontWeight: 700,
-                                letterSpacing: '0.01em',
-                                backgroundColor: badgeColors.bg,
-                                color: badgeColors.fg,
-                                border: `1px solid ${badgeColors.border}`,
-                              }}
-                            >
-                              {tag.label}
-                            </span>
-                          );
-                        })}
-                      {entry.is_me && (
-                        <span
-                          style={{
-                            padding: '2px 7px',
-                            borderRadius: isMaterialYou ? 999 : 6,
-                            fontSize: '0.7rem',
-                            fontWeight: 700,
-                            backgroundColor: tokens.primaryContainer,
-                            color: tokens.onPrimaryContainer,
-                          }}
-                        >
-                          Você
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant, marginTop: 2 }}>
-                      {entry.subjects_count} matérias • {entry.total_absences} faltas •{' '}
-                      {entry.delta_vs_class >= 0 ? '+' : ''}
-                      {entry.delta_vs_class.toFixed(2)} vs sala
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                  {renderPrimaryMetric(entry)}
-                  {!entry.is_me && (
-                    <div onClick={(event) => event.stopPropagation()}>
-                      <EnhancedMorphButton
-                        size="sm"
-                        variant={selectedPeerId === entry.account_id ? 'filled' : 'tonal'}
-                        icon={<Swords size={13} />}
-                        onClick={() => setSelectedPeerId(entry.account_id)}
-                      >
-                        Comparar
-                      </EnhancedMorphButton>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </ExpressiveSegmentedCard>
+              selected={selectedPeerId === entry.account_id}
+              activeSortBy={activeSortBy}
+              scope={scope}
+              expectedSubjectsCount={data.expected_subjects_count}
+              tokens={tokens}
+              isMaterialYou={isMaterialYou}
+              effectiveSeedHex={effectiveSeedHex}
+              effectiveIsDark={effectiveIsDark}
+              animateNumber={!lowEnd && idx < 3}
+              disableCardAnim={lowEnd || idx >= initialRows}
+              onTogglePeer={handleTogglePeer}
+              onSelectPeer={handleSelectPeer}
+            />
           ))
         )}
       </section>

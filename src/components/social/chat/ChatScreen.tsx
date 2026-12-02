@@ -16,7 +16,7 @@ import { useM3Theme } from '../../../theme/ThemeContext';
 import { useBackLayer } from '../../../navigation/backStack';
 import { DURATION, EASING, prefersReducedMotion, spring } from '../../../theme/motion';
 import { usePushedPage } from '../../expressive/PushedPage';
-import { getKeyboardGeometry, onKeyboardInsetChange } from '../../../platform/keyboardInsets';
+import { useKeyboardPinnedBar } from '../../../platform/keyboardInsets';
 import { MorphingLoadingState, MorphingShapeIndicator } from '../../expressive/ShapeMorph';
 import { ProfileAvatar } from '../../profile/ProfileAvatar';
 import { useProfileViewer } from '../../profile/ProfileViewer';
@@ -117,6 +117,8 @@ export const ChatScreen: React.FC<{
   const [viewerGif, setViewerGif] = useState<GiphyItem | null>(null);
 
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const footerRef = useRef<HTMLElement>(null);
+  const floatingRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -309,29 +311,9 @@ export const ChatScreen: React.FC<{
     if (stickRef.current) el.scrollTop = el.scrollHeight;
   }, [items, peerTyping, loading]);
 
-  // Follow the visible area while the keyboard moves using plain layout properties ONLY (never
-  // CSS custom properties, which trigger 13–26ms descendant style recalcs per frame on Android).
-  useLayoutEffect(() => {
-    let pendingRaf = 0;
-    const applyNow = () => {
-      pendingRaf = 0;
-      const el = surfaceRef.current;
-      if (!el) return;
-      const g = getKeyboardGeometry();
-      el.style.top = `${g.vvTop}px`;
-      el.style.height = `${g.vvHeight}px`;
-      el.style.paddingBottom = `max(env(safe-area-inset-bottom, 0px), ${g.inset}px)`;
-    };
-    const schedule = () => {
-      if (!pendingRaf) pendingRaf = requestAnimationFrame(applyNow);
-    };
-    applyNow();
-    const off = onKeyboardInsetChange(schedule);
-    return () => {
-      off();
-      if (pendingRaf) cancelAnimationFrame(pendingRaf);
-    };
-  }, []);
+  // Keep the chat surface & header fixed while ONLY the bottom composer bar (and floating
+  // scroll-to-bottom FAB / notice banners) float above the keyboard on the GPU compositor.
+  useKeyboardPinnedBar(footerRef, listRef, stickRef, [floatingRef]);
 
   // Elastic top/bottom overscroll rubber-band at the edges of the conversation.
   useChatOverscroll(listRef, contentRef, !loading && !loadError);
@@ -495,7 +477,7 @@ export const ChatScreen: React.FC<{
     if (!extrasRef.current || item.deleted || item.local) return;
     setEditing(null);
     setReplyTo(item);
-    window.requestAnimationFrame(() => inputRef.current?.focus());
+    window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
   }, []);
 
   const openMenu = useCallback((item: ChatItem, anchor: HTMLElement) => {
@@ -878,44 +860,52 @@ export const ChatScreen: React.FC<{
           </div>
         </div>
 
-        <button
-          type="button"
-          aria-label={unseen ? `${unseen} novas mensagens` : 'Ir para o fim'}
-          className={`nsac-chat-jump${!atBottom && !loading ? ' is-visible' : ''}`}
-          onClick={() => {
-            stickRef.current = true;
-            setUnseen(0);
-            scrollToBottom(true);
-          }}
-          style={{ backgroundColor: tokens.secondaryContainer, color: tokens.onSecondaryContainer }}
-        >
-          <ArrowDown size={20} />
-          {unseen > 0 && (
-            <span key={unseen} className="nsac-chat-jump-badge" style={{ backgroundColor: tokens.primary, color: tokens.onPrimary }}>
-              {unseen}
-            </span>
-          )}
-        </button>
-
-        {notice && (
-          <div
-            key={notice.id}
-            role="status"
-            className="nsac-chat-notice"
-            style={{
-              backgroundColor: notice.tone === 'error' ? tokens.errorContainer : tokens.onSurface,
-              color: notice.tone === 'error' ? tokens.onErrorContainer : tokens.surface,
+        <div ref={floatingRef} className="nsac-chat-floating">
+          <button
+            type="button"
+            aria-label={unseen ? `${unseen} novas mensagens` : 'Ir para o fim'}
+            className={`nsac-chat-jump${!atBottom && !loading ? ' is-visible' : ''}`}
+            onClick={() => {
+              stickRef.current = true;
+              setUnseen(0);
+              scrollToBottom(true);
             }}
+            style={{ backgroundColor: tokens.secondaryContainer, color: tokens.onSecondaryContainer }}
           >
-            <span style={{ flex: 1 }}>{notice.text}</span>
-            <button type="button" aria-label="Dispensar" onClick={() => setNotice(null)} style={{ border: 'none', background: 'transparent', color: 'inherit', display: 'inline-flex', cursor: 'pointer' }}>
-              <X size={16} />
-            </button>
-          </div>
-        )}
+            <ArrowDown size={20} />
+            {unseen > 0 && (
+              <span key={unseen} className="nsac-chat-jump-badge" style={{ backgroundColor: tokens.primary, color: tokens.onPrimary }}>
+                {unseen}
+              </span>
+            )}
+          </button>
+
+          {notice && (
+            <div
+              key={notice.id}
+              role="status"
+              className="nsac-chat-notice"
+              style={{
+                backgroundColor: notice.tone === 'error' ? tokens.errorContainer : tokens.onSurface,
+                color: notice.tone === 'error' ? tokens.onErrorContainer : tokens.surface,
+              }}
+            >
+              <span style={{ flex: 1 }}>{notice.text}</span>
+              <button type="button" aria-label="Dispensar" onClick={() => setNotice(null)} style={{ border: 'none', background: 'transparent', color: 'inherit', display: 'inline-flex', cursor: 'pointer' }}>
+                <X size={16} />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      <footer className="nsac-chat-footer" style={{ backgroundColor: tokens.background }}>
+      <footer
+        ref={footerRef}
+        className="nsac-chat-footer"
+        style={{
+          backgroundColor: tokens.background,
+        }}
+      >
         <div className="nsac-chat-column">
           {!loading && !loadError && isFriend ? (
             <Composer
@@ -988,7 +978,7 @@ export const ChatScreen: React.FC<{
             setReplyTo(null);
             setEditing(menu.item);
             setDraft(menu.item.text);
-            window.requestAnimationFrame(() => inputRef.current?.focus());
+            window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
           }}
           onUnsend={() => void unsend(menu.item)}
         />

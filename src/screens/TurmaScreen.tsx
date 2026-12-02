@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Camera,
@@ -37,7 +37,7 @@ import type {
   ClassroomOverviewPayload,
 } from '../api/types';
 import { useM3Theme } from '../theme/ThemeContext';
-import { resolveAvatarRadius } from '../theme/materialYou';
+import { resolveAvatarRadius, type M3ColorTokens } from '../theme/materialYou';
 import { EnhancedMorphButton, ExpressiveSegmentedCard } from '../components/expressive/ExpressivePrimitives';
 import { ExpressiveModal, ModalHeader } from '../components/expressive/ExpressiveModal';
 import { MorphingLoadingState } from '../components/expressive/ShapeMorph';
@@ -64,6 +64,304 @@ import {
 } from '../components/TransparencyModal';
 
 const QUICK_REACTIONS = ['👍', '👀', '❤️', '🔥'];
+const INITIAL_ANNOUNCEMENTS_DEFAULT = 5;
+const INITIAL_ANNOUNCEMENTS_LOW_END = 3;
+const ANNOUNCEMENTS_PER_IDLE = 8;
+
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
+const AnnouncementCard = React.memo<{
+  ann: AnnouncementItem;
+  index: number;
+  token: string;
+  isRepresentative: boolean;
+  flashed: boolean;
+  tokens: M3ColorTokens;
+  isMaterialYou: boolean;
+  onTogglePin: (ann: AnnouncementItem) => void;
+  onDelete: (ann: AnnouncementItem) => void;
+  onReaction: (ann: AnnouncementItem, emoji: string) => void;
+  onOpenLightbox: (url: string) => void;
+  onDiscuss: (ann: AnnouncementItem) => void;
+}>(
+  ({
+    ann,
+    index,
+    token,
+    isRepresentative,
+    flashed,
+    tokens,
+    isMaterialYou,
+    onTogglePin,
+    onDelete,
+    onReaction,
+    onOpenLightbox,
+    onDiscuss,
+  }) => {
+    const bodyParts = useMemo(() => (ann.body ? splitText(ann.body) : []), [ann.body]);
+    const formattedDate = useMemo(() => formatFullDate(ann.created_at), [ann.created_at]);
+
+    return (
+      <article
+        data-announcement-id={ann.id}
+        style={{
+          padding: '16px 18px',
+          borderRadius: isMaterialYou ? 24 : 12,
+          backgroundColor: flashed
+            ? tokens.primaryContainer + '55'
+            : ann.pinned
+              ? tokens.primaryContainer + '28'
+              : tokens.surfaceContainerLow,
+          border: `${flashed ? 2 : 1}px solid ${
+            flashed || ann.pinned ? tokens.primary : tokens.outlineVariant
+          }`,
+          transition: 'background-color 300ms ease, border-color 300ms ease',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          ...(index >= 2 ? { contentVisibility: 'auto' as const, containIntrinsicSize: 'auto 220px' } : {}),
+        }}
+      >
+        {/* Author & Badges */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <ProfileAvatar name={ann.author_label} image={ann.author_avatar_url} size={36} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 800, fontSize: '0.88rem' }}>{ann.author_label}</span>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    padding: '1px 7px',
+                    borderRadius: 999,
+                    fontSize: '0.66rem',
+                    fontWeight: 800,
+                    backgroundColor: tokens.primary,
+                    color: tokens.onPrimary,
+                  }}
+                >
+                  <ShieldCheck size={10} /> Representante
+                </span>
+              </div>
+              <div style={{ fontSize: '0.72rem', color: tokens.onSurfaceVariant }}>
+                {formattedDate}
+              </div>
+            </div>
+          </div>
+
+          {isRepresentative && (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                onClick={() => onTogglePin(ann)}
+                title={ann.pinned ? 'Desafixar' : 'Fixar no topo'}
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 999,
+                  border: `1px solid ${tokens.outlineVariant}`,
+                  backgroundColor: ann.pinned ? tokens.primaryContainer : tokens.surfaceContainerHigh,
+                  color: ann.pinned ? tokens.onPrimaryContainer : tokens.onSurfaceVariant,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <Pin size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(ann)}
+                title="Apagar anúncio"
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 999,
+                  border: 'none',
+                  backgroundColor: tokens.errorContainer,
+                  color: tokens.onErrorContainer,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Category + Event date chips */}
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {ann.pinned && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 9px',
+                borderRadius: 999,
+                fontSize: '0.7rem',
+                fontWeight: 800,
+                backgroundColor: tokens.primaryContainer,
+                color: tokens.onPrimaryContainer,
+              }}
+            >
+              <Pin size={11} /> Fixado
+            </span>
+          )}
+          <span
+            style={{
+              padding: '2px 9px',
+              borderRadius: 999,
+              fontSize: '0.7rem',
+              fontWeight: 700,
+              backgroundColor: tokens.surfaceContainerHigh,
+              color: tokens.onSurfaceVariant,
+            }}
+          >
+            {displayAnnouncementTag(ann.category)}
+          </span>
+          {ann.event_date && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 9px',
+                borderRadius: 999,
+                fontSize: '0.7rem',
+                fontWeight: 800,
+                backgroundColor: tokens.gradeWarningContainer,
+                color: tokens.onGradeWarningContainer,
+              }}
+            >
+              <Calendar size={11} /> {daysUntilLabel(ann.event_date)}
+            </span>
+          )}
+        </div>
+
+        {ann.title && (
+          <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 800 }}>{ann.title}</h3>
+        )}
+
+        {bodyParts.length > 0 && (
+          <div style={{ fontSize: '0.9rem', lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+            {bodyParts.map((part, i) =>
+              part.kind === 'link' ? (
+                <a
+                  key={i}
+                  href={part.value}
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    openExternalUrl(part.value);
+                  }}
+                  style={{ color: tokens.primary, textDecoration: 'underline' }}
+                >
+                  {part.value}
+                </a>
+              ) : (
+                <React.Fragment key={i}>{part.value}</React.Fragment>
+              )
+            )}
+          </div>
+        )}
+
+        {ann.attachment_url && (
+          <AuthMediaImage
+            token={token}
+            src={ann.attachment_url}
+            alt={ann.title || 'Imagem do anúncio'}
+            onClick={() => onOpenLightbox(ann.attachment_url!)}
+            style={{
+              width: '100%',
+              maxHeight: 320,
+              borderRadius: 16,
+              objectFit: 'cover',
+              cursor: 'pointer',
+              display: 'block',
+            }}
+          />
+        )}
+
+        {/* Footer: quick reactions + read count + discuss in chat */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
+            paddingTop: 4,
+            borderTop: `1px solid ${tokens.outlineVariant}`,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {QUICK_REACTIONS.map((em) => {
+              const r = ann.reactions.find((x) => x.emoji === em);
+              return (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => onReaction(ann, em)}
+                  style={{
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: `1px solid ${r?.mine ? tokens.primary : tokens.outlineVariant}`,
+                    backgroundColor: r?.mine ? tokens.primaryContainer : tokens.surfaceContainerHigh,
+                    color: tokens.onSurface,
+                    fontSize: '0.76rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {em} {r ? r.count : ''}
+                </button>
+              );
+            })}
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: '0.73rem',
+                color: tokens.onSurfaceVariant,
+                marginLeft: 4,
+              }}
+            >
+              <Eye size={13} /> {ann.read_count}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onDiscuss(ann)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '5px 11px',
+              borderRadius: 999,
+              border: 'none',
+              backgroundColor: tokens.secondaryContainer,
+              color: tokens.onSecondaryContainer,
+              fontSize: '0.74rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <MessageSquare size={13} /> Discutir no Chat
+          </button>
+        </div>
+      </article>
+    );
+  }
+);
 
 function daysUntilLabel(isoDate: string): string {
   const target = new Date(`${isoDate}T12:00:00`);
@@ -110,7 +408,11 @@ export const TurmaScreen: React.FC<{
   const [tagsMenuOpen, setTagsMenuOpen] = useState(false);
   const [tagSearch, setTagSearch] = useState('');
   const [announcementChannel, setAnnouncementChannel] = useState<'turma' | 'dev'>('turma');
+  const [hasSwitchedChannel, setHasSwitchedChannel] = useState(false);
   const [devUnreadCount, setDevUnreadCount] = useState(0);
+  const lowEnd = isLowEndDevice();
+  const initialAnnouncementsCount = lowEnd ? INITIAL_ANNOUNCEMENTS_LOW_END : INITIAL_ANNOUNCEMENTS_DEFAULT;
+  const [visibleAnnouncementLimit, setVisibleAnnouncementLimit] = useState(initialAnnouncementsCount);
 
   const [electionOpen, setElectionOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
@@ -190,21 +492,32 @@ export const TurmaScreen: React.FC<{
   }, [highlightAnnouncementId, overview, onConsumedHighlightAnnouncement]);
 
   // Live SSE updates for announcements, unread chat counters, representatives & appearance
+  // (deferred past initial tab-transition frames so stream setup doesn't stall mount).
   useEffect(() => {
     if (!overview) return;
-    return subscribeClassroomStream(token, () => {
-      void load(true);
-    });
+    let unsub: (() => void) | null = null;
+    const timer = window.setTimeout(() => {
+      unsub = subscribeClassroomStream(token, () => {
+        void load(true);
+      });
+    }, 280);
+    return () => {
+      window.clearTimeout(timer);
+      unsub?.();
+    };
   }, [token, overview?.room.id, load]);
 
-  // Mark unread announcements as read automatically when viewed
+  // Mark unread announcements as read automatically when viewed (deferred past tab switch)
   useEffect(() => {
     if (!overview) return;
     const unread = overview.announcements.filter((a) => !a.read_by_me && !a.deleted);
     if (unread.length === 0) return;
-    for (const ann of unread.slice(0, 8)) {
-      void markAnnouncementRead(token, ann.id).catch(() => {});
-    }
+    const timer = window.setTimeout(() => {
+      for (const ann of unread.slice(0, 8)) {
+        void markAnnouncementRead(token, ann.id).catch(() => {});
+      }
+    }, 280);
+    return () => window.clearTimeout(timer);
   }, [token, overview?.announcements]);
 
   const handleAppearanceUpload = async (
@@ -233,33 +546,56 @@ export const TurmaScreen: React.FC<{
     }
   };
 
-  const handleTogglePin = async (ann: AnnouncementItem) => {
-    try {
-      await updateClassroomAnnouncement(token, ann.id, { pinned: !ann.pinned });
-      await load(true);
-    } catch (err) {
-      setError(err instanceof NsacApiClientError ? err.message : 'Não foi possível alterar fixação.');
-    }
-  };
+  const handleTogglePin = useCallback(
+    (ann: AnnouncementItem) => {
+      void (async () => {
+        try {
+          await updateClassroomAnnouncement(token, ann.id, { pinned: !ann.pinned });
+          await load(true);
+        } catch (err) {
+          setError(err instanceof NsacApiClientError ? err.message : 'Não foi possível alterar fixação.');
+        }
+      })();
+    },
+    [token, load]
+  );
 
-  const handleDeleteAnnouncement = async (ann: AnnouncementItem) => {
-    try {
-      await deleteClassroomAnnouncement(token, ann.id);
-      await load(true);
-    } catch (err) {
-      setError(err instanceof NsacApiClientError ? err.message : 'Não foi possível apagar o anúncio.');
-    }
-  };
+  const handleDeleteAnnouncement = useCallback(
+    (ann: AnnouncementItem) => {
+      void (async () => {
+        try {
+          await deleteClassroomAnnouncement(token, ann.id);
+          await load(true);
+        } catch (err) {
+          setError(err instanceof NsacApiClientError ? err.message : 'Não foi possível apagar o anúncio.');
+        }
+      })();
+    },
+    [token, load]
+  );
 
-  const handleReaction = async (ann: AnnouncementItem, emoji: string) => {
-    const already = ann.reactions.some((r) => r.mine && r.emoji === emoji);
-    try {
-      await setAnnouncementReaction(token, ann.id, already ? null : emoji);
-      await load(true);
-    } catch {
-      // ignore
-    }
-  };
+  const handleReaction = useCallback(
+    (ann: AnnouncementItem, emoji: string) => {
+      const already = ann.reactions.some((r) => r.mine && r.emoji === emoji);
+      void (async () => {
+        try {
+          await setAnnouncementReaction(token, ann.id, already ? null : emoji);
+          await load(true);
+        } catch {
+          // ignore
+        }
+      })();
+    },
+    [token, load]
+  );
+
+  const handleOpenLightbox = useCallback((url: string) => {
+    setLightboxUrl(url);
+  }, []);
+
+  const handleDiscussAnnouncement = useCallback((ann: AnnouncementItem) => {
+    setActiveChat({ kind: 'chat', refAnnouncement: ann });
+  }, []);
 
   const radius = isMaterialYou ? 28 : 14;
 
@@ -288,6 +624,50 @@ export const TurmaScreen: React.FC<{
     return dynamicTags.filter((t) => tagSearchKey(t.tag).includes(q));
   }, [dynamicTags, tagSearch]);
 
+  const visibleAnnouncements = useMemo(() => {
+    if (!overview) return [];
+    const targetKey = tagFilter === 'all' ? null : tagSearchKey(tagFilter);
+    return overview.announcements.filter(
+      (a) =>
+        !a.deleted &&
+        (targetKey === null || tagSearchKey(displayAnnouncementTag(a.category)) === targetKey)
+    );
+  }, [overview, tagFilter]);
+
+  useEffect(() => {
+    setVisibleAnnouncementLimit(initialAnnouncementsCount);
+    const total = visibleAnnouncements.length;
+    if (total <= initialAnnouncementsCount) return;
+    let cancelled = false;
+    let handle = 0;
+    const idle = (cb: () => void) =>
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback(cb, { timeout: 260 })
+        : window.setTimeout(cb, 48);
+    const cancel = (h: number) =>
+      typeof window.cancelIdleCallback === 'function'
+        ? window.cancelIdleCallback(h)
+        : window.clearTimeout(h);
+    const grow = () => {
+      if (cancelled) return;
+      startTransition(() => {
+        setVisibleAnnouncementLimit((n) => {
+          const next = Math.min(total, n + ANNOUNCEMENTS_PER_IDLE);
+          if (next < total) handle = idle(grow);
+          return next;
+        });
+      });
+    };
+    const settleTimer = window.setTimeout(() => {
+      if (!cancelled) handle = idle(grow);
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(settleTimer);
+      if (handle) cancel(handle);
+    };
+  }, [tagFilter, visibleAnnouncements.length, initialAnnouncementsCount]);
+
   if (loading && !overview) {
     return (
       <div style={{ padding: '64px 16px', display: 'flex', justifyContent: 'center' }}>
@@ -311,11 +691,6 @@ export const TurmaScreen: React.FC<{
   }
 
   const { room } = overview;
-  const visibleAnnouncements = overview.announcements.filter(
-    (a) =>
-      !a.deleted &&
-      (tagFilter === 'all' || tagSearchKey(displayAnnouncementTag(a.category)) === tagSearchKey(tagFilter))
-  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 16 : 12 }}>
@@ -356,7 +731,10 @@ export const TurmaScreen: React.FC<{
           type="button"
           role="tab"
           aria-selected={announcementChannel === 'turma'}
-          onClick={() => setAnnouncementChannel('turma')}
+          onClick={() => {
+            setHasSwitchedChannel(true);
+            setAnnouncementChannel('turma');
+          }}
           style={{
             position: 'relative',
             zIndex: 1,
@@ -377,7 +755,10 @@ export const TurmaScreen: React.FC<{
           type="button"
           role="tab"
           aria-selected={announcementChannel === 'dev'}
-          onClick={() => setAnnouncementChannel('dev')}
+          onClick={() => {
+            setHasSwitchedChannel(true);
+            setAnnouncementChannel('dev');
+          }}
           style={{
             position: 'relative',
             zIndex: 1,
@@ -417,7 +798,7 @@ export const TurmaScreen: React.FC<{
       </div>
 
       {announcementChannel === 'dev' ? (
-        <div key="channel-dev" className="m3-page-axis-x-forward">
+        <div key="channel-dev" className={hasSwitchedChannel && !lowEnd ? 'm3-page-axis-x-forward' : undefined}>
           <DevAnnouncementsPanel
             token={token}
             refreshSignal={refreshSignal}
@@ -429,7 +810,7 @@ export const TurmaScreen: React.FC<{
       ) : (
         <div
           key="channel-turma"
-          className="m3-page-axis-x-backward"
+          className={hasSwitchedChannel && !lowEnd ? 'm3-page-axis-x-backward' : undefined}
           style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 16 : 12 }}
         >
       {/* 1. ROOM HERO CARD (Banner + Room Avatar + Representatives) */}
@@ -476,7 +857,7 @@ export const TurmaScreen: React.FC<{
                 fontSize: '0.74rem',
                 fontWeight: 700,
                 cursor: 'pointer',
-                backdropFilter: 'blur(8px)',
+                ...(lowEnd ? {} : { backdropFilter: 'blur(8px)' }),
               }}
             >
               <Camera size={13} /> Personalizar canal
@@ -951,264 +1332,22 @@ export const TurmaScreen: React.FC<{
             </ExpressiveSegmentedCard>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {visibleAnnouncements.map((ann) => (
-                <article
+              {visibleAnnouncements.slice(0, visibleAnnouncementLimit).map((ann, idx) => (
+                <AnnouncementCard
                   key={ann.id}
-                  data-announcement-id={ann.id}
-                  style={{
-                    padding: '16px 18px',
-                    borderRadius: isMaterialYou ? 24 : 12,
-                    backgroundColor:
-                      flashedAnnouncementId === ann.id
-                        ? tokens.primaryContainer + '55'
-                        : ann.pinned
-                          ? tokens.primaryContainer + '28'
-                          : tokens.surfaceContainerLow,
-                    border: `${flashedAnnouncementId === ann.id ? 2 : 1}px solid ${
-                      flashedAnnouncementId === ann.id || ann.pinned ? tokens.primary : tokens.outlineVariant
-                    }`,
-                    transition: 'background-color 300ms ease, border-color 300ms ease',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
-                  {/* Author & Badges */}
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                      <ProfileAvatar name={ann.author_label} image={ann.author_avatar_url} size={36} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span style={{ fontWeight: 800, fontSize: '0.88rem' }}>{ann.author_label}</span>
-                          <span
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 3,
-                              padding: '1px 7px',
-                              borderRadius: 999,
-                              fontSize: '0.66rem',
-                              fontWeight: 800,
-                              backgroundColor: tokens.primary,
-                              color: tokens.onPrimary,
-                            }}
-                          >
-                            <ShieldCheck size={10} /> Representante
-                          </span>
-                        </div>
-                        <div style={{ fontSize: '0.72rem', color: tokens.onSurfaceVariant }}>
-                          {formatFullDate(ann.created_at)}
-                        </div>
-                      </div>
-                    </div>
-
-                    {overview.am_i_representative && (
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePin(ann)}
-                          title={ann.pinned ? 'Desafixar' : 'Fixar no topo'}
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: 999,
-                            border: `1px solid ${tokens.outlineVariant}`,
-                            backgroundColor: ann.pinned ? tokens.primaryContainer : tokens.surfaceContainerHigh,
-                            color: ann.pinned ? tokens.onPrimaryContainer : tokens.onSurfaceVariant,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <Pin size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteAnnouncement(ann)}
-                          title="Apagar anúncio"
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: 999,
-                            border: 'none',
-                            backgroundColor: tokens.errorContainer,
-                            color: tokens.onErrorContainer,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Category + Event date chips */}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {ann.pinned && (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          padding: '2px 9px',
-                          borderRadius: 999,
-                          fontSize: '0.7rem',
-                          fontWeight: 800,
-                          backgroundColor: tokens.primaryContainer,
-                          color: tokens.onPrimaryContainer,
-                        }}
-                      >
-                        <Pin size={11} /> Fixado
-                      </span>
-                    )}
-                    <span
-                      style={{
-                        padding: '2px 9px',
-                        borderRadius: 999,
-                        fontSize: '0.7rem',
-                        fontWeight: 700,
-                        backgroundColor: tokens.surfaceContainerHigh,
-                        color: tokens.onSurfaceVariant,
-                      }}
-                    >
-                      {displayAnnouncementTag(ann.category)}
-                    </span>
-                    {ann.event_date && (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          padding: '2px 9px',
-                          borderRadius: 999,
-                          fontSize: '0.7rem',
-                          fontWeight: 800,
-                          backgroundColor: tokens.gradeWarningContainer,
-                          color: tokens.onGradeWarningContainer,
-                        }}
-                      >
-                        <Calendar size={11} /> {daysUntilLabel(ann.event_date)}
-                      </span>
-                    )}
-                  </div>
-
-                  {ann.title && (
-                    <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 800 }}>{ann.title}</h3>
-                  )}
-
-                  {ann.body && (
-                    <div style={{ fontSize: '0.9rem', lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                      {splitText(ann.body).map((part, i) =>
-                        part.kind === 'link' ? (
-                          <a
-                            key={i}
-                            href={part.value}
-                            onClick={(ev) => {
-                              ev.preventDefault();
-                              openExternalUrl(part.value);
-                            }}
-                            style={{ color: tokens.primary, textDecoration: 'underline' }}
-                          >
-                            {part.value}
-                          </a>
-                        ) : (
-                          <React.Fragment key={i}>{part.value}</React.Fragment>
-                        )
-                      )}
-                    </div>
-                  )}
-
-                  {ann.attachment_url && (
-                    <AuthMediaImage
-                      token={token}
-                      src={ann.attachment_url}
-                      alt={ann.title || 'Imagem do anúncio'}
-                      onClick={() => setLightboxUrl(ann.attachment_url)}
-                      style={{
-                        width: '100%',
-                        maxHeight: 320,
-                        borderRadius: 16,
-                        objectFit: 'cover',
-                        cursor: 'pointer',
-                        display: 'block',
-                      }}
-                    />
-                  )}
-
-                  {/* Footer: quick reactions + read count + discuss in chat */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                      paddingTop: 4,
-                      borderTop: `1px solid ${tokens.outlineVariant}`,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      {QUICK_REACTIONS.map((em) => {
-                        const r = ann.reactions.find((x) => x.emoji === em);
-                        return (
-                          <button
-                            key={em}
-                            type="button"
-                            onClick={() => void handleReaction(ann, em)}
-                            style={{
-                              padding: '4px 9px',
-                              borderRadius: 999,
-                              border: `1px solid ${r?.mine ? tokens.primary : tokens.outlineVariant}`,
-                              backgroundColor: r?.mine ? tokens.primaryContainer : tokens.surfaceContainerHigh,
-                              color: tokens.onSurface,
-                              fontSize: '0.76rem',
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            {em} {r ? r.count : ''}
-                          </button>
-                        );
-                      })}
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          fontSize: '0.73rem',
-                          color: tokens.onSurfaceVariant,
-                          marginLeft: 4,
-                        }}
-                      >
-                        <Eye size={13} /> {ann.read_count}
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveChat({ kind: 'chat', refAnnouncement: ann })}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        padding: '5px 11px',
-                        borderRadius: 999,
-                        border: 'none',
-                        backgroundColor: tokens.secondaryContainer,
-                        color: tokens.onSecondaryContainer,
-                        fontSize: '0.74rem',
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <MessageSquare size={13} /> Discutir no Chat
-                    </button>
-                  </div>
-                </article>
+                  ann={ann}
+                  index={idx}
+                  token={token}
+                  isRepresentative={overview.am_i_representative}
+                  flashed={flashedAnnouncementId === ann.id}
+                  tokens={tokens}
+                  isMaterialYou={isMaterialYou}
+                  onTogglePin={handleTogglePin}
+                  onDelete={handleDeleteAnnouncement}
+                  onReaction={handleReaction}
+                  onOpenLightbox={handleOpenLightbox}
+                  onDiscuss={handleDiscussAnnouncement}
+                />
               ))}
             </div>
           )}
@@ -1482,7 +1621,7 @@ const ClassroomShareInviteBanner: React.FC<{
   classCode: string;
   missingCount: number;
   variant: 'locked' | 'growing';
-}> = ({ classCode, missingCount, variant }) => {
+}> = React.memo(({ classCode, missingCount, variant }) => {
   const { tokens, isMaterialYou } = useM3Theme();
   const [copied, setCopied] = useState(false);
   const [dismissed, setDismissed] = useState(() => {
@@ -1635,4 +1774,4 @@ const ClassroomShareInviteBanner: React.FC<{
       </div>
     </div>
   );
-};
+});

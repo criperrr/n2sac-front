@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   GraduationCap,
   CalendarClock,
@@ -22,6 +22,31 @@ import { useMinimumBusy } from '../theme/motion';
 import { RefreshCooldownLabel } from './PollCountdown';
 
 const RAIL_COLLAPSED_KEY = 'nsac_rail_collapsed';
+const DESKTOP_MEDIA_QUERY = '(min-width: 920px)';
+
+function subscribeIsDesktop(callback: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return () => {};
+  }
+  const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
+  if (typeof mql.addEventListener === 'function') {
+    mql.addEventListener('change', callback);
+    return () => mql.removeEventListener('change', callback);
+  }
+  mql.addListener(callback);
+  return () => mql.removeListener(callback);
+}
+
+function getIsDesktopSnapshot(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
+}
+
+export function useIsDesktop(): boolean {
+  return useSyncExternalStore(subscribeIsDesktop, getIsDesktopSnapshot, () => false);
+}
 
 export type AppTabId = 'boletim' | 'turma' | 'ranking' | 'frequencia' | 'sentinela' | 'profile' | 'settings';
 
@@ -226,6 +251,7 @@ export const ExpressiveNavigationShell: React.FC<{
   children,
 }) => {
   const { tokens } = useM3Theme();
+  const isDesktop = useIsDesktop();
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1';
@@ -252,10 +278,14 @@ export const ExpressiveNavigationShell: React.FC<{
 
   // Overlay pages read --nsac-rail-offset and --nsac-top-bar-height from :root, so mirror them there.
   useEffect(() => {
-    document.documentElement.classList.toggle('nsac-rail-collapsed', railCollapsed);
-  }, [railCollapsed]);
+    document.documentElement.classList.toggle('nsac-rail-collapsed', isDesktop && railCollapsed);
+  }, [isDesktop, railCollapsed]);
 
   useEffect(() => {
+    if (isDesktop) {
+      document.documentElement.style.removeProperty('--nsac-top-bar-height');
+      return;
+    }
     const el = topBarRef.current;
     if (!el) return;
     const sync = () => {
@@ -274,18 +304,19 @@ export const ExpressiveNavigationShell: React.FC<{
       ro.disconnect();
       document.documentElement.style.removeProperty('--nsac-top-bar-height');
     };
-  }, []);
+  }, [isDesktop]);
 
   return (
     <div className="nsac-shell-layout" style={{ backgroundColor: tokens.background, color: tokens.onBackground }}>
       {/* Desktop / Tablet Navigation Rail (collapsible) */}
-      <aside
-        className={`nsac-desktop-rail${railCollapsed ? ' is-collapsed' : ''}`}
-        style={{
-          backgroundColor: tokens.surfaceContainerLow,
-          borderRight: `1px solid ${tokens.outlineVariant}`,
-        }}
-      >
+      {isDesktop && (
+        <aside
+          className={`nsac-desktop-rail${railCollapsed ? ' is-collapsed' : ''}`}
+          style={{
+            backgroundColor: tokens.surfaceContainerLow,
+            borderRight: `1px solid ${tokens.outlineVariant}`,
+          }}
+        >
         <div className="nsac-rail-header">
           <div className="nsac-rail-fade nsac-rail-brand">
             <N2sacLogo size={56} mode={showRefreshing ? 'spin' : 'settle'} />
@@ -470,10 +501,12 @@ export const ExpressiveNavigationShell: React.FC<{
           </button>
         </div>
       </aside>
+      )}
 
       {/* Main Content Area */}
       <div className="nsac-main-viewport">
-        {/* Mobile Top Bar (hidden on Desktop via CSS) */}
+        {/* Mobile Top Bar (only mounted below 920px) */}
+        {!isDesktop && (
         <header
           ref={topBarRef}
           className="nsac-top-bar"
@@ -593,12 +626,18 @@ export const ExpressiveNavigationShell: React.FC<{
             </button>
           </div>
         </header>
+        )}
 
-        <MobilePullToRefreshContainer refreshing={showRefreshing} onRefresh={onManualRefresh}>
+        {isDesktop ? (
           <main className="nsac-page-content">{children}</main>
-        </MobilePullToRefreshContainer>
+        ) : (
+          <MobilePullToRefreshContainer refreshing={showRefreshing} onRefresh={onManualRefresh}>
+            <main className="nsac-page-content">{children}</main>
+          </MobilePullToRefreshContainer>
+        )}
 
-        {/* Mobile Floating Pill Bottom Navigation Bar */}
+        {/* Mobile Floating Pill Bottom Navigation Bar (only mounted below 920px) */}
+        {!isDesktop && (
         <nav
           className="nsac-floating-bottom-pill"
           style={
@@ -619,6 +658,7 @@ export const ExpressiveNavigationShell: React.FC<{
             />
           ))}
         </nav>
+        )}
       </div>
     </div>
   );

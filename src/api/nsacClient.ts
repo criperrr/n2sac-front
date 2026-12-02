@@ -5,6 +5,7 @@ import {
   putOfflineEntry,
   reportNetworkStatus,
 } from '../offline/offlineStore';
+import { createSwrMemoryCache } from './swrCache';
 import type {
   AccountProfileResponse,
   AllYearsResponse,
@@ -26,6 +27,9 @@ import type {
   HomeInfo,
   LoginResponse,
   PeerComparisonDetail,
+  ProfileThemeCopyResponse,
+  ProfileThemePayload,
+  ProfileThemeSource,
   PublicProfile,
   RankingPreferences,
   RankingScope,
@@ -34,7 +38,9 @@ import type {
   SaidaRecord,
   SendMessagePayload,
   SocialOverview,
+  SocialUserSummary,
   StudentSearchResult,
+  UpdateUserProfileInput,
 } from './types';
 
 const SESSION_STORAGE_KEY = 'nsac_expressive_session_v2';
@@ -242,6 +248,9 @@ export async function loginNsacZeroTrust(
   return envelope.data;
 }
 
+const socialOverviewSwr = createSwrMemoryCache<SocialOverview>(4, 45_000);
+const followListSwr = createSwrMemoryCache<SocialUserSummary[]>(32, 60_000);
+
 export async function logoutNsacSession(token: string): Promise<void> {
   const base = getApiBaseUrl();
   try {
@@ -253,6 +262,8 @@ export async function logoutNsacSession(token: string): Promise<void> {
     });
   } finally {
     rankingPrefsCache = null;
+    socialOverviewSwr.invalidate();
+    followListSwr.invalidate();
     invalidateCompareCache();
     saveStoredSession(null);
   }
@@ -654,6 +665,11 @@ export interface UserProfileData {
   display_name: string | null;
   bio: string | null;
   accent_hex?: string | null;
+  theme_enabled?: boolean;
+  theme_source?: ProfileThemeSource | null;
+  profile_theme?: ProfileThemePayload | null;
+  allow_theme_copy?: boolean;
+  theme_copies_count?: number;
   avatar_data_url: string | null;
   banner_data_url: string | null;
   tags?: import('./types').AccountTagBadge[];
@@ -797,13 +813,7 @@ export async function verifyGoogleOfficialName(
 
 export async function updateUserProfile(
   token: string,
-  payload: {
-    display_name?: string | null;
-    bio?: string | null;
-    accent_hex?: string | null;
-    avatar_data_url?: string | null;
-    banner_data_url?: string | null;
-  }
+  payload: UpdateUserProfileInput
 ): Promise<UserProfileData> {
   const base = getApiBaseUrl();
   const res = await fetch(`${base}/api/v1/account/profile`, {
@@ -1403,6 +1413,64 @@ export async function fetchPublicProfile(token: string, accountId: number): Prom
   return env.data;
 }
 
+/**
+ * Records that the signed-in user adopted/copied a classmate's profile theme.
+ * Fails gracefully when talking to older servers that do not yet expose this endpoint.
+ */
+export async function fetchPublicProfilesBatch(
+  token: string,
+  accountIds: number[]
+): Promise<PublicProfile[]> {
+  if (!token || accountIds.length === 0) return [];
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/v1/profiles/batch`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ account_ids: accountIds.slice(0, 15) }),
+    });
+    if (res.ok) {
+      const env = (await res.json()) as ApiSuccessEnvelope<{ profiles: PublicProfile[] }>;
+      return env.data?.profiles ?? [];
+    }
+  } catch {
+    // Fallback below for older servers or transient errors
+  }
+  const settled = await Promise.all(
+    accountIds.slice(0, 12).map((id) => fetchPublicProfile(token, id).catch(() => null))
+  );
+  return settled.filter((p): p is PublicProfile => p !== null);
+}
+
+export async function recordProfileThemeCopy(
+  token: string,
+  accountId: number
+): Promise<ProfileThemeCopyResponse> {
+  const fallback: ProfileThemeCopyResponse = { copied: false, theme_copies_count: 0 };
+  if (!token || !Number.isFinite(accountId) || accountId <= 0) return fallback;
+  try {
+    const base = getApiBaseUrl();
+    const res = await fetch(`${base}/api/v1/profiles/${accountId}/theme/copy`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return fallback;
+    const env = (await res.json()) as Partial<ApiSuccessEnvelope<ProfileThemeCopyResponse>>;
+    if (env?.success && env.data && typeof env.data.theme_copies_count === 'number') {
+      return {
+        copied: Boolean(env.data.copied),
+        theme_copies_count: env.data.theme_copies_count,
+      };
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function fetchProfileFollowers(
   token: string,
   accountId: number
@@ -1531,6 +1599,18 @@ export function loadProfileImage(token: string, path: string): Promise<string | 
 
   imageCache.set(path, pending);
   return pending;
+}
+
+export function prewarmProfileImage(token: string, path: string | null | undefined): void {
+  if (!path || /^(data|blob):/.test(path)) return;
+  void loadProfileImage(token, path).then((blobUrl) => {
+    if (!blobUrl || typeof Image === 'undefined') return;
+    const img = new Image();
+    img.src = blobUrl;
+    if (typeof img.decode === 'function') {
+      void img.decode().catch(() => {});
+    }
+  });
 }
 
 /** Students findable by name (word prefixes, accent-insensitive) or by their exact e-mail. */
@@ -2360,7 +2440,7 @@ export async function sendClassroomChannelTyping(
 
 const classroomMediaCache = new Map<string, string>();
 
-/** Fetches an authenticated room JPEG asset (avatar, banner, announcement/message attachment) as a cached Object URL. */
+/** Fetches an authenticated room JPEG asset (avatar, banner, announcement/message attachment) as a cached Object URL (RAM + Cache API). */
 export async function fetchAuthenticatedMediaUrl(
   token: string,
   relativePath: string
@@ -2369,12 +2449,32 @@ export async function fetchAuthenticatedMediaUrl(
   if (cached) return cached;
   const base = getApiBaseUrl();
   const url = relativePath.startsWith('http') ? relativePath : `${base}${relativePath}`;
+  const cache = await openMediaCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit && hit.ok) {
+        const objUrl = URL.createObjectURL(await hit.blob());
+        classroomMediaCache.set(relativePath, objUrl);
+        return objUrl;
+      }
+    } catch {
+      // Ignore Cache API read errors
+    }
+  }
   try {
     const res = await fetch(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return null;
+    if (cache) {
+      try {
+        await cache.put(url, res.clone());
+      } catch {
+        // Ignore quota / Cache API write errors
+      }
+    }
     const blob = await res.blob();
     const objUrl = URL.createObjectURL(blob);
     classroomMediaCache.set(relativePath, objUrl);

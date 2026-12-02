@@ -1,0 +1,30 @@
+# Reusable Maestro Flow: Turma & Desenvolvimento 20-Post Scroll Stress
+# Recommended fixture: turma-dev-20
+appId: com.cti.n2sac
+---
+- extendedWaitUntil:
+    visible: "Anúncios"
+    timeout: 8000
+- tapOn: "Anúncios"
+- waitForAnimationToEnd:
+    timeout: 3000
+- extendedWaitUntil:
+    visible: "Desenvolvimento"
+    timeout: 6000
+- tapOn: "Desenvolvimento"
+- waitForAnimationToEnd:
+    timeout: 3000
+- repeat:
+    times: 4
+    commands:
+      - swipe:
+          direction: UP
+          duration: 180
+- repeat:
+    times: 4
+    commands:
+      - swipe:
+          direction: DOWN
+          duration: 180
+- waitForAnimationToEnd:
+    timeout: 2000

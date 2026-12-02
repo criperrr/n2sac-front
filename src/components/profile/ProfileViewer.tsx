@@ -1,14 +1,26 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowLeft,
   Ban,
+  BookmarkPlus,
   Check,
   ChevronRight,
   Clock,
   Crown,
+  Eye,
   Handshake,
   Lock,
   MessageCircle,
+  Palette,
   Swords,
   Trophy,
   UserCheck,
@@ -31,15 +43,40 @@ import {
   fetchProfileFollowers,
   fetchProfileFollowing,
   fetchPublicProfile,
+  fetchPublicProfilesBatch,
   followStudent,
   loadCachedUserProfile,
   NsacApiClientError,
+  prewarmProfileImage,
+  recordProfileThemeCopy,
   unblockStudent,
   unfollowStudent,
 } from '../../api/nsacClient';
-import type { PublicProfile, RelationshipStatus, SocialUserSummary } from '../../api/types';
-import { useM3Theme } from '../../theme/ThemeContext';
-import { ExpressiveModal, MetricTile, ModalIconButton } from '../expressive/ExpressiveModal';
+import type {
+  ProfileThemePayload,
+  PublicProfile,
+  RelationshipStatus,
+  SocialUserSummary,
+} from '../../api/types';
+import { MONET_SCHEME_OPTIONS, type MonetSchemeStyle } from '../../theme/materialYou';
+import { computePresetPreviewsBatchOffThread } from '../../theme/monetWorkerClient';
+import { addOrBumpSavedMonetPreset, loadSavedMonetPresets } from '../../theme/savedPresets';
+import {
+  prefetchScopedProfileTokens,
+  prefetchScopedProfileTokensBatch,
+  resolveProfileTheme,
+  ScopedProfileTheme,
+  useScopedProfileTokens,
+} from '../../theme/ScopedProfileTheme';
+import { useM3Theme, withInstantThemeSwap } from '../../theme/ThemeContext';
+import {
+  ExpressiveModal,
+  MetricTile,
+  ModalIconButton,
+  type ModalCloseOptions,
+  type ModalMorphRect,
+} from '../expressive/ExpressiveModal';
+import { getThemeTrialDockTargetRect, spawnCircularThemeFillWave } from '../ThemeTrialBar';
 import { EnhancedMorphButton, RevealNumber } from '../expressive/ExpressivePrimitives';
 import { MorphingShapeIndicator } from '../expressive/ShapeMorph';
 import { ShimmerVeil } from '../expressive/ShimmerVeil';
@@ -63,13 +100,19 @@ export interface ProfilePreview {
   average?: number | null;
   /** Offers "Comparar" in the profile and runs it (after the sheet closes). */
   onCompare?: () => void;
+  /** Optional pre-known adaptive theme (e.g. returning from Live Trial) so frame 0 has zero color flash. */
+  initialTheme?: ProfileThemePayload | null;
 }
 
 interface ProfileViewerValue {
   token: string | null;
   socialRevision: number;
   bumpSocialRevision: () => void;
-  openProfile: (preview: ProfilePreview, originEl?: HTMLElement | null) => void;
+  openProfile: (
+    preview: ProfilePreview,
+    originEl?: HTMLElement | null,
+    originRect?: ModalMorphRect | null
+  ) => void;
   openChat: (peer: ChatPeerTarget) => void;
   celebrateFriendship: (friend: FriendshipCelebrationTarget) => void;
   showNotice: (text: string) => void;
@@ -97,7 +140,11 @@ export const ProfileViewerProvider: React.FC<{
   accountId?: number | null;
   children: React.ReactNode;
 }> = ({ token, accountId = null, children }) => {
-  const [open, setOpen] = useState<{ preview: ProfilePreview; origin: HTMLElement | null } | null>(null);
+  const [open, setOpen] = useState<{
+    preview: ProfilePreview;
+    origin: HTMLElement | null;
+    originRect: ModalMorphRect | null;
+  } | null>(null);
   const [chatPeer, setChatPeer] = useState<ChatPeerTarget | null>(null);
   const [celebration, setCelebration] = useState<FriendshipCelebrationTarget | null>(null);
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
@@ -112,9 +159,13 @@ export const ProfileViewerProvider: React.FC<{
   const bumpSocialRevision = useCallback(() => setSocialRevision((n) => n + 1), []);
   const showNotice = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
   const openProfile = useCallback(
-    (preview: ProfilePreview, originEl: HTMLElement | null = null) => {
+    (
+      preview: ProfilePreview,
+      originEl: HTMLElement | null = null,
+      originRect: ModalMorphRect | null = null
+    ) => {
       trackFeatureUsage('profile_viewer_open');
-      setOpen({ preview, origin: originEl });
+      setOpen({ preview, origin: originEl, originRect });
     },
     []
   );
@@ -200,30 +251,12 @@ export const ProfileViewerProvider: React.FC<{
     <ProfileViewerContext.Provider value={value}>
       {children}
       {open && token && (
-        <ExpressiveModal
-          ariaLabel={`Perfil de ${open.preview.label}`}
+        <ProfileModalHost
+          token={token}
+          open={open}
           onClose={() => setOpen(null)}
-          originEl={open.origin}
-          maxWidth={460}
-          // Above the full-screen chat, which opens profiles from its header.
-          zIndex={10120}
-        >
-          {(close) => {
-            const closeAnd = (after?: () => void) =>
-              close(() => {
-                setOpen(null);
-                after?.();
-              });
-            return (
-              <ProfileSheet
-                token={token}
-                preview={open.preview}
-                close={closeAnd}
-                onPrivate={() => closeAnd(() => showNotice('Perfil privado'))}
-              />
-            );
-          }}
-        </ExpressiveModal>
+          onPrivate={() => showNotice('Perfil privado')}
+        />
       )}
       {chatPeer && token && (
         <ChatScreen
@@ -283,26 +316,208 @@ const Snackbar: React.FC<{ text: string }> = ({ text }) => {
 };
 
 const BANNER_HEIGHT = 132;
+const publicProfileCache = new Map<number, PublicProfile>();
+
+/**
+ * Warms `publicProfileCache` and `scopedTokenLru` (off-thread via `monetWorker`)
+ * for a list of visible ranking classmates so tapping any profile opens in 0ms.
+ */
+export async function prewarmPublicProfiles(
+  token: string,
+  accountIds: number[],
+  isDark: boolean,
+  isAmoled: boolean
+): Promise<void> {
+  const pending = accountIds.filter((id) => Number.isFinite(id) && id > 0 && !publicProfileCache.has(id));
+  if (pending.length === 0) return;
+
+  const profiles = await fetchPublicProfilesBatch(token, pending);
+  const themes: Array<ProfileThemePayload | null> = [];
+  for (const p of profiles) {
+    publicProfileCache.set(p.account_id, p);
+    themes.push(resolveProfileTheme(p.profile_theme, p.accent_hex));
+    prewarmProfileImage(token, p.avatar_url);
+    prewarmProfileImage(token, p.banner_url);
+  }
+  if (themes.length > 0) {
+    await prefetchScopedProfileTokensBatch(themes, isDark, isAmoled);
+  }
+}
+
+function getInitialScopedTheme(preview: ProfilePreview): ProfileThemePayload | null {
+  const cached = publicProfileCache.get(preview.accountId);
+  if (cached) {
+    const resolved = resolveProfileTheme(cached.profile_theme, cached.accent_hex);
+    if (resolved) return resolved;
+  }
+  return preview.initialTheme ?? null;
+}
+
+const ProfileModalHost: React.FC<{
+  token: string;
+  open: { preview: ProfilePreview; origin: HTMLElement | null; originRect: ModalMorphRect | null };
+  onClose: () => void;
+  onPrivate: () => void;
+}> = ({ token, open, onClose, onPrivate }) => {
+  const [scopedThemeState, setScopedThemeState] = useState<{
+    accountId: number;
+    theme: ProfileThemePayload | null;
+  }>(() => ({
+    accountId: open.preview.accountId,
+    theme: getInitialScopedTheme(open.preview),
+  }));
+  const [surfaceSettled, setSurfaceSettled] = useState(false);
+
+  // Synchronously resolve from cache whenever `accountId` switches (Profile A -> Follower B)
+  // so frame 0 has zero color flash and zero mid-open CSS transition burst.
+  const scopedTheme =
+    scopedThemeState.accountId === open.preview.accountId
+      ? scopedThemeState.theme
+      : getInitialScopedTheme(open.preview);
+
+  const { tokens: modalTokens, isScoped, cssVars } = useScopedProfileTokens(scopedTheme);
+
+  useEffect(() => {
+    setScopedThemeState({
+      accountId: open.preview.accountId,
+      theme: getInitialScopedTheme(open.preview),
+    });
+  }, [open.preview.accountId, open.preview.initialTheme]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSurfaceSettled(true), 260);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const handleResolvedThemeChange = useCallback(
+    (theme: ProfileThemePayload | null) => {
+      setScopedThemeState({ accountId: open.preview.accountId, theme });
+    },
+    [open.preview.accountId]
+  );
+
+  const surfaceStyle = useMemo<React.CSSProperties>(() => {
+    const base: React.CSSProperties = surfaceSettled ? {} : { transition: 'none' };
+    if (!isScoped) return base;
+    return {
+      ...cssVars,
+      ...base,
+      backgroundColor: modalTokens.surfaceContainerLow,
+      borderColor: modalTokens.outlineVariant,
+      color: modalTokens.onSurface,
+    };
+  }, [isScoped, cssVars, modalTokens, surfaceSettled]);
+
+  return (
+    <ExpressiveModal
+      ariaLabel={`Perfil de ${open.preview.label}`}
+      onClose={onClose}
+      originEl={open.origin}
+      originRect={open.originRect}
+      maxWidth={460}
+      // Above the full-screen chat, which opens profiles from its header.
+      zIndex={10120}
+      surfaceStyle={surfaceStyle}
+    >
+      {(close) => {
+        const closeAnd = (after?: () => void, options?: ModalCloseOptions) =>
+          close(() => {
+            onClose();
+            after?.();
+          }, options);
+        return (
+          <ScopedProfileTheme theme={scopedTheme}>
+            <ProfileSheet
+              token={token}
+              preview={open.preview}
+              close={closeAnd}
+              onPrivate={() => closeAnd(onPrivate)}
+              onResolvedThemeChange={handleResolvedThemeChange}
+            />
+          </ScopedProfileTheme>
+        );
+      }}
+    </ExpressiveModal>
+  );
+};
+
+function getStyleLabel(style: ProfileThemePayload['palette_style']): string {
+  if (style === 'editorial') return 'Editorial';
+  return MONET_SCHEME_OPTIONS.find((opt) => opt.id === style)?.label ?? 'Fidelidade';
+}
 
 const ProfileSheet: React.FC<{
   token: string;
   preview: ProfilePreview;
-  close: (next?: () => void) => void;
+  close: (next?: () => void, options?: ModalCloseOptions) => void;
   onPrivate: () => void;
-}> = ({ token, preview, close, onPrivate }) => {
-  const { tokens, isMaterialYou } = useM3Theme();
+  onResolvedThemeChange?: (theme: ProfileThemePayload | null) => void;
+}> = ({ token, preview, close, onPrivate, onResolvedThemeChange }) => {
+  const {
+    tokens,
+    isMaterialYou,
+    effectiveIsDark,
+    effectiveIsAmoled,
+    effectiveSeedHex,
+    effectiveStyle,
+    activeTrial,
+    startThemeTrial,
+    markThemeTrialOrbArrived,
+    dismissThemeTrial,
+    updateSettings,
+  } = useM3Theme();
   const { openProfile, openChat, celebrateFriendship, bumpSocialRevision, showNotice } = useProfileViewer();
-  const [profile, setProfile] = useState<PublicProfile | null>(null);
-  const [state, setState] = useState<'loading' | 'ready' | 'private' | 'error'>('loading');
+  const [profile, setProfile] = useState<PublicProfile | null>(
+    () => publicProfileCache.get(preview.accountId) ?? null
+  );
+  const [profileAccountId, setProfileAccountId] = useState<number>(preview.accountId);
+  const [state, setState] = useState<'loading' | 'ready' | 'private' | 'error'>(() =>
+    publicProfileCache.has(preview.accountId) ? 'ready' : 'loading'
+  );
+  // Defer ShimmerVeil until after the modal opening animation settles so cached/fast opens
+  // spawn zero shimmer haze/sweep/brake animations on frame 0.
+  const [openSettled, setOpenSettled] = useState(false);
   const [socialBusy, setSocialBusy] = useState(false);
+  const [savingTheme, setSavingTheme] = useState(false);
+  const [themeSaved, setThemeSaved] = useState(false);
   const [confirmBlock, setConfirmBlock] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [followListTab, setFollowListTab] = useState<'followers' | 'following' | null>(null);
+  const [returningFromFollowList, setReturningFromFollowList] = useState(false);
   const [followListUsers, setFollowListUsers] = useState<SocialUserSummary[]>([]);
   const [followListLoading, setFollowListLoading] = useState(false);
   const [followListError, setFollowListError] = useState<string | null>(null);
 
+  const onResolvedThemeChangeRef = useRef(onResolvedThemeChange);
+  onResolvedThemeChangeRef.current = onResolvedThemeChange;
+
+  const polarityRef = useRef({ isDark: effectiveIsDark, isAmoled: effectiveIsAmoled });
+  polarityRef.current = { isDark: effectiveIsDark, isAmoled: effectiveIsAmoled };
+
+  const revealedAverageAccountRef = useRef<number | null>(null);
+  const trialMorphingRef = useRef(false);
+  const bannerImgRef = useRef<HTMLImageElement>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setOpenSettled(true), 240);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Derive synchronously for the active `preview.accountId` so switching Profile A -> Follower B
+  // never leaks Profile A's banner, bio, tags, or relationship state for even 1 render frame.
+  const cachedForCurrent = publicProfileCache.get(preview.accountId) ?? null;
+  const activeProfile =
+    profile && profile.account_id === preview.accountId ? profile : cachedForCurrent;
+  const activeState: 'loading' | 'ready' | 'private' | 'error' =
+    profileAccountId === preview.accountId
+      ? state
+      : cachedForCurrent
+        ? 'ready'
+        : 'loading';
+
   const openFollowList = async (kind: 'followers' | 'following') => {
+    revealedAverageAccountRef.current = preview.accountId;
+    setReturningFromFollowList(false);
     setFollowListTab(kind);
     setFollowListLoading(true);
     setFollowListError(null);
@@ -323,30 +538,74 @@ const ProfileSheet: React.FC<{
   };
 
   const loadProfile = useCallback(async () => {
+    setProfileAccountId(preview.accountId);
     setState('loading');
     try {
       const p = await fetchPublicProfile(token, preview.accountId);
+      const resolved = resolveProfileTheme(p.profile_theme, p.accent_hex);
+      if (resolved) {
+        await prefetchScopedProfileTokens(
+          resolved,
+          polarityRef.current.isDark,
+          polarityRef.current.isAmoled
+        );
+      }
+      onResolvedThemeChangeRef.current?.(resolved);
+      publicProfileCache.set(preview.accountId, p);
       setProfile(p);
+      setProfileAccountId(preview.accountId);
       setState('ready');
     } catch (err: unknown) {
+      onResolvedThemeChangeRef.current?.(null);
+      setProfileAccountId(preview.accountId);
       setState(err instanceof NsacApiClientError && err.status === 404 ? 'private' : 'error');
     }
   }, [token, preview.accountId]);
 
   useEffect(() => {
     let cancelled = false;
-    setState('loading');
+    const cached = publicProfileCache.get(preview.accountId) ?? null;
+    trialMorphingRef.current = false;
+    setProfile(cached);
+    setProfileAccountId(preview.accountId);
+    setBannerLoaded(null);
+    setConfirmBlock(false);
+    setReportOpen(false);
+    setReturningFromFollowList(false);
+    if (cached) {
+      setState('ready');
+      onResolvedThemeChangeRef.current?.(
+        resolveProfileTheme(cached.profile_theme, cached.accent_hex) ?? preview.initialTheme ?? null
+      );
+    } else {
+      setState('loading');
+      onResolvedThemeChangeRef.current?.(preview.initialTheme ?? null);
+    }
+    setThemeSaved(false);
     setFollowListTab(null);
     setFollowListUsers([]);
     setFollowListError(null);
     fetchPublicProfile(token, preview.accountId)
-      .then((p) => {
+      .then(async (p) => {
+        const resolved = resolveProfileTheme(p.profile_theme, p.accent_hex);
+        if (resolved) {
+          await prefetchScopedProfileTokens(
+            resolved,
+            polarityRef.current.isDark,
+            polarityRef.current.isAmoled
+          );
+        }
         if (cancelled) return;
+        publicProfileCache.set(preview.accountId, p);
+        onResolvedThemeChangeRef.current?.(resolved);
         setProfile(p);
+        setProfileAccountId(preview.accountId);
         setState('ready');
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        onResolvedThemeChangeRef.current?.(null);
+        setProfileAccountId(preview.accountId);
         setState(err instanceof NsacApiClientError && err.status === 404 ? 'private' : 'error');
       });
     return () => {
@@ -354,22 +613,28 @@ const ProfileSheet: React.FC<{
     };
   }, [token, preview.accountId]);
 
-  const onPrivateRef = React.useRef(onPrivate);
+  const onPrivateRef = useRef(onPrivate);
   onPrivateRef.current = onPrivate;
   useEffect(() => {
-    if (state === 'private') onPrivateRef.current();
-  }, [state]);
+    if (activeState === 'private') onPrivateRef.current();
+  }, [activeState]);
 
-  const banner = useProfileImage(profile?.banner_url ?? null);
+  const banner = useProfileImage(activeProfile?.banner_url ?? null);
   const [bannerLoaded, setBannerLoaded] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (banner && bannerImgRef.current?.complete && bannerImgRef.current.naturalWidth > 0) {
+      setBannerLoaded(banner);
+    }
+  }, [banner]);
   const bannerPending =
-    state === 'loading' ||
-    (Boolean(profile?.banner_url) && (banner === undefined || (banner !== null && bannerLoaded !== banner)));
-  const label = profile?.display_label ?? preview.label;
-  const avatar = profile?.avatar_url ?? preview.avatarUrl ?? null;
-  const classCode = profile?.class_code ?? preview.classCode ?? null;
-  const isMe = profile?.is_me ?? false;
-  const rel: RelationshipStatus | null = profile?.relationship ?? null;
+    activeState === 'loading' ||
+    (Boolean(activeProfile?.banner_url) &&
+      (banner === undefined || (banner !== null && bannerLoaded !== banner)));
+  const label = activeProfile?.display_label ?? preview.label;
+  const avatar = activeProfile?.avatar_url ?? preview.avatarUrl ?? null;
+  const classCode = activeProfile?.class_code ?? preview.classCode ?? null;
+  const isMe = activeProfile?.is_me ?? false;
+  const rel: RelationshipStatus | null = activeProfile?.relationship ?? null;
 
   const applyRelationship = (nextRel: RelationshipStatus, followersDelta = 0) => {
     setProfile((prev) =>
@@ -480,9 +745,175 @@ const ProfileSheet: React.FC<{
     }
   };
 
-  const profileAccent = profile?.accent_hex ?? null;
-  const canViewFollowers = profile ? (profile.can_view_followers ?? true) : false;
-  const canViewFollowing = profile ? (profile.can_view_following ?? true) : false;
+  const effectiveProfileTheme = useMemo(
+    () => resolveProfileTheme(activeProfile?.profile_theme, activeProfile?.accent_hex),
+    [activeProfile?.profile_theme, activeProfile?.accent_hex]
+  );
+  const firstName = useMemo(() => label.trim().split(/\s+/)[0] || label, [label]);
+
+  const alreadySavedInDesigns = useMemo(() => {
+    if (!effectiveProfileTheme) return false;
+    const monetStyle: MonetSchemeStyle =
+      effectiveProfileTheme.palette_style === 'editorial'
+        ? 'fidelity'
+        : effectiveProfileTheme.palette_style;
+    const normalizedSeed = effectiveProfileTheme.seed_hex.toUpperCase();
+    return loadSavedMonetPresets().some(
+      (p) =>
+        p.seedHex.toUpperCase() === normalizedSeed &&
+        p.paletteStyle === monetStyle &&
+        p.contrastLevel === effectiveProfileTheme.contrast_level &&
+        p.monetChromaScale === effectiveProfileTheme.chroma_scale &&
+        p.monetHueShift === effectiveProfileTheme.hue_shift &&
+        p.monetToneShift === effectiveProfileTheme.tone_shift &&
+        p.monetHarmonizeGrades === effectiveProfileTheme.harmonize_grades
+    );
+  }, [effectiveProfileTheme, themeSaved]);
+
+  const trialBtnWrapRef = useRef<HTMLDivElement>(null);
+  const applyBtnWrapRef = useRef<HTMLDivElement>(null);
+
+  const handleTrialTheme = () => {
+    if (!effectiveProfileTheme || trialMorphingRef.current) return;
+    trialMorphingRef.current = true;
+    const rect = trialBtnWrapRef.current?.getBoundingClientRect();
+    const originPoint =
+      rect && (rect.width > 0 || rect.height > 0)
+        ? { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 }
+        : undefined;
+    const morphTarget = getThemeTrialDockTargetRect(tokens.primaryContainer);
+    const precomputedTokens =
+      effectiveSeedHex === effectiveProfileTheme.seed_hex &&
+      effectiveStyle === effectiveProfileTheme.palette_style
+        ? tokens
+        : undefined;
+    let morphFinished = false;
+
+    // Parallel choreography:
+    // 1) Switch the underlying app theme synchronously via `withInstantThemeSwap` (0 CSS
+    //    transitions, reusing precomputed scoped tokens when available).
+    // 2) Simultaneously morph this Profile modal into the docked 56x56 orb; when it arrives,
+    //    reveal the orb + drop its icon top-to-bottom.
+    void startThemeTrial(preview.accountId, label, effectiveProfileTheme, originPoint, {
+      avatarUrl: avatar,
+      classCode,
+      rank: preview.rank ?? null,
+      average: preview.average ?? null,
+      onCompare: preview.onCompare,
+      tokens: precomputedTokens,
+      skipCircularTransition: true,
+      awaitOrbArrival: true,
+    }).then(() => {
+      if (morphFinished) markThemeTrialOrbArrived();
+    });
+
+    close(
+      () => {
+        morphFinished = true;
+        markThemeTrialOrbArrived();
+      },
+      { morphToRect: morphTarget }
+    );
+  };
+
+  const handleApplySavedTheme = (originEl?: HTMLElement | null) => {
+    if (!effectiveProfileTheme) return;
+    const isEditorial = effectiveProfileTheme.palette_style === 'editorial';
+    const monetStyle: MonetSchemeStyle =
+      effectiveProfileTheme.palette_style === 'editorial'
+        ? 'fidelity'
+        : effectiveProfileTheme.palette_style;
+    const normalizedSeed = effectiveProfileTheme.seed_hex.toUpperCase();
+    const matchedPreset = loadSavedMonetPresets().find(
+      (p) =>
+        p.seedHex.toUpperCase() === normalizedSeed &&
+        p.paletteStyle === monetStyle &&
+        p.contrastLevel === effectiveProfileTheme.contrast_level &&
+        p.monetChromaScale === effectiveProfileTheme.chroma_scale &&
+        p.monetHueShift === effectiveProfileTheme.hue_shift &&
+        p.monetToneShift === effectiveProfileTheme.tone_shift &&
+        p.monetHarmonizeGrades === effectiveProfileTheme.harmonize_grades
+    );
+    spawnCircularThemeFillWave(originEl ?? null, tokens.primary, tokens.primaryContainer);
+    close(() => {
+      withInstantThemeSwap(() => {
+        if (activeTrial) {
+          dismissThemeTrial();
+        }
+        updateSettings({
+          designSystem: isEditorial ? 'default' : 'material-you',
+          ...(matchedPreset ? { presetId: matchedPreset.id } : {}),
+          seedHex: effectiveProfileTheme.seed_hex,
+          useSystemDynamicColor: false,
+          autoCourseSeed: false,
+          paletteStyle: effectiveProfileTheme.palette_style,
+          contrastLevel: effectiveProfileTheme.contrast_level,
+          monetChromaScale: effectiveProfileTheme.chroma_scale,
+          monetHueShift: effectiveProfileTheme.hue_shift,
+          monetToneShift: effectiveProfileTheme.tone_shift,
+          monetHarmonizeGrades: effectiveProfileTheme.harmonize_grades,
+        });
+      });
+      showNotice('Tema aplicado!');
+    });
+  };
+
+  const handleSaveTheme = async () => {
+    if (!effectiveProfileTheme || savingTheme) return;
+    setSavingTheme(true);
+    try {
+      const monetStyle: MonetSchemeStyle =
+        effectiveProfileTheme.palette_style === 'editorial'
+          ? 'fidelity'
+          : effectiveProfileTheme.palette_style;
+      const batchInput = [
+        {
+          id: 'copied',
+          seedHex: effectiveProfileTheme.seed_hex,
+          paletteStyle: monetStyle,
+          contrastLevel: effectiveProfileTheme.contrast_level,
+          monetChromaScale: effectiveProfileTheme.chroma_scale,
+          monetHueShift: effectiveProfileTheme.hue_shift,
+          monetToneShift: effectiveProfileTheme.tone_shift,
+          monetHarmonizeGrades: effectiveProfileTheme.harmonize_grades,
+        },
+      ];
+      const [lightMap, darkMap] = await Promise.all([
+        computePresetPreviewsBatchOffThread(batchInput, false),
+        computePresetPreviewsBatchOffThread(batchInput, true),
+      ]);
+      addOrBumpSavedMonetPreset({
+        name: (effectiveProfileTheme.name?.trim() || `Tema de ${firstName}`).slice(0, 32),
+        seedHex: effectiveProfileTheme.seed_hex,
+        paletteStyle: monetStyle,
+        contrastLevel: effectiveProfileTheme.contrast_level,
+        monetChromaScale: effectiveProfileTheme.chroma_scale,
+        monetHueShift: effectiveProfileTheme.hue_shift,
+        monetToneShift: effectiveProfileTheme.tone_shift,
+        monetHarmonizeGrades: effectiveProfileTheme.harmonize_grades,
+        previewLight: lightMap.copied,
+        previewDark: darkMap.copied,
+      });
+      setThemeSaved(true);
+      showNotice('Tema salvo em Meus designs!');
+      void recordProfileThemeCopy(token, preview.accountId)
+        .then((res) => {
+          if (res.theme_copies_count > 0) {
+            setProfile((prev) =>
+              prev ? { ...prev, theme_copies_count: res.theme_copies_count } : prev
+            );
+          }
+        })
+        .catch(() => {});
+    } catch {
+      showNotice('Não foi possível salvar o tema agora');
+    } finally {
+      setSavingTheme(false);
+    }
+  };
+
+  const canViewFollowers = activeProfile ? (activeProfile.can_view_followers ?? true) : false;
+  const canViewFollowing = activeProfile ? (activeProfile.can_view_following ?? true) : false;
 
   if (followListTab !== null) {
     return (
@@ -499,7 +930,13 @@ const ProfileSheet: React.FC<{
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <ModalIconButton label="Voltar ao perfil" onClick={() => setFollowListTab(null)}>
+            <ModalIconButton
+              label="Voltar ao perfil"
+              onClick={() => {
+                setReturningFromFollowList(true);
+                setFollowListTab(null);
+              }}
+            >
               <ArrowLeft size={17} />
             </ModalIconButton>
             <div style={{ minWidth: 0 }}>
@@ -635,7 +1072,11 @@ const ProfileSheet: React.FC<{
   }
 
   return (
-    <div style={{ margin: '-4px -4px 0' }}>
+    <div
+      key={returningFromFollowList ? `profile-back-${preview.accountId}` : `profile-${preview.accountId}`}
+      className={returningFromFollowList ? 'm3-page-axis-x-backward' : undefined}
+      style={{ margin: '-4px -4px 0' }}
+    >
       {/* Banner with the avatar overlapping its bottom edge */}
       <div
         style={{
@@ -643,16 +1084,15 @@ const ProfileSheet: React.FC<{
           height: BANNER_HEIGHT,
           flexShrink: 0,
           borderRadius: isMaterialYou ? 24 : 12,
-          background: profileAccent
-            ? `linear-gradient(135deg, ${profileAccent}cc, ${profileAccent}44)`
-            : `linear-gradient(135deg, ${tokens.primaryContainer}, ${tokens.tertiaryContainer})`,
-          border: profileAccent ? `1px solid ${profileAccent}66` : undefined,
+          background: `linear-gradient(135deg, ${tokens.primaryContainer}, ${tokens.tertiaryContainer})`,
+          border: effectiveProfileTheme ? `1px solid ${tokens.outlineVariant}` : undefined,
         }}
       >
         {/* Clipped layer: image + loading veil (the avatar below overflows the banner on purpose). */}
         <div style={{ position: 'absolute', inset: 0, borderRadius: 'inherit', overflow: 'hidden' }}>
           {banner && (
             <img
+              ref={bannerImgRef}
               src={banner}
               alt=""
               draggable={false}
@@ -664,16 +1104,14 @@ const ProfileSheet: React.FC<{
                 height: '100%',
                 objectFit: 'cover',
                 opacity: bannerLoaded === banner ? 1 : 0,
-                transform: bannerLoaded === banner ? 'scale(1)' : 'scale(1.06)',
-                transition:
-                  'opacity 700ms cubic-bezier(0.2, 0, 0, 1), transform 1100ms cubic-bezier(0.05, 0.7, 0.1, 1)',
+                transition: bannerLoaded === banner ? 'opacity 220ms cubic-bezier(0.2, 0, 0, 1)' : 'none',
               }}
             />
           )}
-          <ShimmerVeil active={bannerPending} />
+          <ShimmerVeil active={openSettled && bannerPending} />
         </div>
         <div style={{ position: 'absolute', top: 10, right: 10, zIndex: 2, display: 'flex', gap: 6 }}>
-          {!isMe && state === 'ready' && (
+          {!isMe && activeState === 'ready' && (
             <ModalIconButton label="Denunciar perfil" onClick={() => setReportOpen(true)}>
               <Flag size={16} />
             </ModalIconButton>
@@ -690,7 +1128,7 @@ const ProfileSheet: React.FC<{
               }}
             />
           )}
-          {!isMe && state === 'ready' && rel && (
+          {!isMe && activeState === 'ready' && rel && (
             <ModalIconButton
               label={rel.blocked_by_me ? 'Desbloquear aluno' : confirmBlock ? 'Confirmar bloqueio' : 'Bloquear aluno'}
               onClick={() => void handleToggleBlock()}
@@ -727,8 +1165,13 @@ const ProfileSheet: React.FC<{
                 borderRadius: 999,
                 fontSize: '0.72rem',
                 fontWeight: 700,
-                backgroundColor: tokens.surfaceContainerHighest,
-                color: tokens.onSurfaceVariant,
+                backgroundColor: effectiveProfileTheme
+                  ? tokens.primaryContainer
+                  : tokens.surfaceContainerHighest,
+                color: effectiveProfileTheme
+                  ? tokens.onPrimaryContainer
+                  : tokens.onSurfaceVariant,
+                border: effectiveProfileTheme ? `1px solid ${tokens.outlineVariant}` : undefined,
               }}
             >
               {classCode}
@@ -766,10 +1209,10 @@ const ProfileSheet: React.FC<{
               Amigos
             </span>
           )}
-          {profile?.official_name_verified && (
-            <GoogleVerifiedTag officialName={profile.official_name} />
+          {activeProfile?.official_name_verified && (
+            <GoogleVerifiedTag officialName={activeProfile.official_name} />
           )}
-          {(profile?.tags ?? []).map((tg) => (
+          {(activeProfile?.tags ?? []).map((tg) => (
             <span
               key={tg.slug}
               title={tg.description}
@@ -788,7 +1231,7 @@ const ProfileSheet: React.FC<{
           ))}
         </div>
 
-        {state === 'ready' && profile?.official_name && (
+        {activeState === 'ready' && activeProfile?.official_name && (
           <div
             style={{
               display: 'inline-flex',
@@ -801,11 +1244,11 @@ const ProfileSheet: React.FC<{
             }}
           >
             <UserRound size={13} style={{ flexShrink: 0, opacity: 0.85 }} />
-            <span>{profile.official_name}</span>
+            <span>{activeProfile.official_name}</span>
           </div>
         )}
 
-        {state === 'ready' && profile && (
+        {activeState === 'ready' && activeProfile && (
           <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
             <button
               type="button"
@@ -820,19 +1263,17 @@ const ProfileSheet: React.FC<{
                 padding: '6px 12px',
                 borderRadius: isMaterialYou ? 999 : 10,
                 backgroundColor: tokens.surfaceContainerHigh,
-                border: `1px solid ${
-                  canViewFollowers && profileAccent ? `${profileAccent}55` : tokens.outlineVariant
-                }`,
+                border: `1px solid ${tokens.outlineVariant}`,
                 fontSize: '0.8rem',
                 color: tokens.onSurfaceVariant,
                 cursor: canViewFollowers ? 'pointer' : 'default',
               }}
             >
-              <Users size={13} color={profileAccent ?? tokens.primary} />
+              <Users size={13} color={tokens.primary} />
               <strong style={{ color: tokens.onSurface, fontWeight: 800 }}>
-                {profile.followers_count ?? 0}
+                {activeProfile.followers_count ?? 0}
               </strong>
-              {(profile.followers_count ?? 0) === 1 ? 'seguidor' : 'seguidores'}
+              {(activeProfile.followers_count ?? 0) === 1 ? 'seguidor' : 'seguidores'}
               {canViewFollowers ? (
                 <ChevronRight size={13} style={{ opacity: 0.7 }} />
               ) : (
@@ -852,17 +1293,15 @@ const ProfileSheet: React.FC<{
                 padding: '6px 12px',
                 borderRadius: isMaterialYou ? 999 : 10,
                 backgroundColor: tokens.surfaceContainerHigh,
-                border: `1px solid ${
-                  canViewFollowing && profileAccent ? `${profileAccent}55` : tokens.outlineVariant
-                }`,
+                border: `1px solid ${tokens.outlineVariant}`,
                 fontSize: '0.8rem',
                 color: tokens.onSurfaceVariant,
                 cursor: canViewFollowing ? 'pointer' : 'default',
               }}
             >
-              <UserCheck size={13} color={profileAccent ?? tokens.tertiary} />
+              <UserCheck size={13} color={tokens.tertiary} />
               <strong style={{ color: tokens.onSurface, fontWeight: 800 }}>
-                {profile.following_count ?? 0}
+                {activeProfile.following_count ?? 0}
               </strong>
               seguindo
               {canViewFollowing ? (
@@ -909,7 +1348,7 @@ const ProfileSheet: React.FC<{
         )}
 
         {/* Incoming pending follow request banner */}
-        {!isMe && state === 'ready' && rel?.incoming === 'pending' && (
+        {!isMe && activeState === 'ready' && rel?.incoming === 'pending' && (
           <div
             style={{
               marginTop: 12,
@@ -949,7 +1388,7 @@ const ProfileSheet: React.FC<{
         )}
 
         {/* Bio skeleton: same footprint as the bio, so the sheet keeps its size while loading. */}
-        {state === 'loading' && (
+        {activeState === 'loading' && (
           <div style={{ marginTop: 12, display: 'grid', gap: 8 }} aria-label="Carregando perfil">
             {[92, 64].map((w) => (
               <div
@@ -963,23 +1402,140 @@ const ProfileSheet: React.FC<{
                   overflow: 'hidden',
                 }}
               >
-                <ShimmerVeil active compact radius={999} />
+                <ShimmerVeil active={openSettled} compact radius={999} />
               </div>
             ))}
           </div>
         )}
 
-        {state === 'ready' && (
-          <p style={{ margin: '10px 0 0', fontSize: '0.9rem', lineHeight: 1.5, color: profile?.bio ? tokens.onSurface : tokens.onSurfaceVariant }}>
-            {profile?.bio ?? 'Sem bio ainda.'}
+        {activeState === 'ready' && (
+          <p style={{ margin: '10px 0 0', fontSize: '0.9rem', lineHeight: 1.5, color: activeProfile?.bio ? tokens.onSurface : tokens.onSurfaceVariant }}>
+            {activeProfile?.bio ?? 'Sem bio ainda.'}
           </p>
         )}
 
-        {state === 'ready' && profile?.connections && profile.connections.length > 0 && (
-          <ProfileConnectionsStrip connections={profile.connections} />
+        {activeState === 'ready' && activeProfile?.connections && activeProfile.connections.length > 0 && (
+          <ProfileConnectionsStrip connections={activeProfile.connections} />
         )}
 
-        {state === 'error' && (
+        {/* Viewed colleague's adaptive theme card (hidden when allow_theme_copy === false, while modal stays themed) */}
+        {!isMe && activeState === 'ready' && effectiveProfileTheme && activeProfile?.allow_theme_copy !== false && (
+          <div
+            style={{
+              marginTop: 14,
+              padding: '12px 14px',
+              borderRadius: isMaterialYou ? 20 : 12,
+              backgroundColor: tokens.surfaceContainerHigh,
+              border: `1px solid ${tokens.outlineVariant}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <div
+                  aria-hidden="true"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '5px 7px',
+                    borderRadius: 999,
+                    backgroundColor: tokens.surfaceContainerLow,
+                    border: `1px solid ${tokens.outlineVariant}`,
+                    flexShrink: 0,
+                  }}
+                >
+                  {[tokens.primary, tokens.secondary, tokens.tertiary].map((swatch, idx) => (
+                    <span
+                      key={idx}
+                      style={{
+                        width: 12,
+                        height: 12,
+                        borderRadius: 999,
+                        backgroundColor: swatch,
+                        display: 'inline-block',
+                      }}
+                    />
+                  ))}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div
+                    style={{
+                      fontSize: '0.84rem',
+                      fontWeight: 800,
+                      color: tokens.onSurface,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    Tema de {firstName}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '0.73rem',
+                      color: tokens.onSurfaceVariant,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {effectiveProfileTheme.name?.trim() || 'Tema personalizado'} •{' '}
+                    {getStyleLabel(effectiveProfileTheme.palette_style)}
+                    {(activeProfile?.theme_copies_count ?? 0) > 0 && (
+                      <>
+                        {' '}• {activeProfile!.theme_copies_count}{' '}
+                        {activeProfile!.theme_copies_count === 1 ? 'colega usa' : 'colegas usam'}
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div ref={trialBtnWrapRef}>
+                <EnhancedMorphButton
+                  size="sm"
+                  fullWidth
+                  variant="tonal"
+                  icon={<Eye size={14} />}
+                  onClick={handleTrialTheme}
+                >
+                  Testar tema
+                </EnhancedMorphButton>
+              </div>
+              <div ref={applyBtnWrapRef}>
+                <EnhancedMorphButton
+                  size="sm"
+                  fullWidth
+                  variant="filled"
+                  disabled={savingTheme}
+                  icon={
+                    savingTheme ? (
+                      <MorphingShapeIndicator size={14} label="Salvando tema" />
+                    ) : alreadySavedInDesigns ? (
+                      <Palette size={14} />
+                    ) : (
+                      <BookmarkPlus size={14} />
+                    )
+                  }
+                  onClick={() =>
+                    alreadySavedInDesigns
+                      ? handleApplySavedTheme(applyBtnWrapRef.current)
+                      : void handleSaveTheme()
+                  }
+                >
+                  {alreadySavedInDesigns ? 'Aplicar' : 'Salvar tema'}
+                </EnhancedMorphButton>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeState === 'error' && (
           <div
             style={{
               marginTop: 14,
@@ -1020,7 +1576,22 @@ const ProfileSheet: React.FC<{
             {preview.average != null && (
               <MetricTile
                 label="Média"
-                value={<RevealNumber value={preview.average} decimals={2} />}
+                value={
+                  returningFromFollowList || revealedAverageAccountRef.current === preview.accountId ? (
+                    <span data-no-size-morph style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {preview.average.toFixed(2)}
+                    </span>
+                  ) : (
+                    <RevealNumber
+                      value={preview.average}
+                      decimals={2}
+                      delayMs={240}
+                      onReveal={() => {
+                        revealedAverageAccountRef.current = preview.accountId;
+                      }}
+                    />
+                  )
+                }
                 caption="no período filtrado"
                 background={tokens.primaryContainer}
                 color={tokens.onPrimaryContainer}
@@ -1030,7 +1601,7 @@ const ProfileSheet: React.FC<{
         )}
 
         {/* Primary social actions */}
-        {!isMe && state === 'ready' && rel && !rel.blocked_by_me && !rel.blocked_me && (
+        {!isMe && activeState === 'ready' && rel && !rel.blocked_by_me && !rel.blocked_me && (
           <div style={{ display: 'grid', gridTemplateColumns: rel.is_friend ? '1fr 1fr' : '1fr', gap: 8, marginTop: 16 }}>
             <EnhancedMorphButton
               fullWidth

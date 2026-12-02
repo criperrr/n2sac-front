@@ -1,4 +1,17 @@
 import React, { useEffect, useState } from 'react';
+import { prefersReducedMotion } from '../../theme/motion';
+
+function getExpandFallbackMs(): number {
+  if (typeof window === 'undefined') return 510;
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue('--m3-spring-default-spatial-duration')
+    .trim();
+  const parsed = parseFloat(raw);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return Math.ceil(raw.endsWith('ms') ? parsed : parsed * 1000) + 60;
+  }
+  return 510;
+}
 
 /**
  * Expand/collapse in place (M3 container growing within its parent): height animates through
@@ -10,16 +23,39 @@ export const Expandable: React.FC<{ open: boolean; children: React.ReactNode }> 
   const [expanded, setExpanded] = useState(open);
 
   useEffect(() => {
+    const reduced = prefersReducedMotion();
     if (open) {
       setMounted(true);
+      if (reduced) {
+        setExpanded(true);
+        return;
+      }
       // Next frame, so the 0fr starting row is committed before it transitions to 1fr.
-      const frame = requestAnimationFrame(() => requestAnimationFrame(() => setExpanded(true)));
-      return () => cancelAnimationFrame(frame);
+      let innerFrame = 0;
+      const frame = requestAnimationFrame(() => {
+        innerFrame = requestAnimationFrame(() => setExpanded(true));
+      });
+      return () => {
+        cancelAnimationFrame(frame);
+        cancelAnimationFrame(innerFrame);
+      };
     }
+
     setExpanded(false);
+    if (reduced) {
+      setMounted(false);
+      return;
+    }
+
+    // Fallback unmount timer so collapsed children always unmount even if `transitionend`
+    // is skipped (reduced-motion CSS override, display:none ancestor, or interrupted collapse).
+    const timer = window.setTimeout(() => setMounted(false), getExpandFallbackMs());
+    return () => window.clearTimeout(timer);
   }, [open]);
 
   if (!mounted) return null;
+
+  const reduced = prefersReducedMotion();
 
   return (
     <div
@@ -30,10 +66,12 @@ export const Expandable: React.FC<{ open: boolean; children: React.ReactNode }> 
         display: 'grid',
         gridTemplateRows: expanded ? '1fr' : '0fr',
         opacity: expanded ? 1 : 0,
-        transition: [
-          'grid-template-rows var(--m3-spring-default-spatial-duration, 450ms) var(--m3-spring-default-spatial, cubic-bezier(0.05, 0.7, 0.1, 1))',
-          'opacity var(--m3-spring-default-effects-duration, 200ms) var(--m3-spring-default-effects, linear)',
-        ].join(', '),
+        transition: reduced
+          ? 'none'
+          : [
+              'grid-template-rows var(--m3-spring-default-spatial-duration, 450ms) var(--m3-spring-default-spatial, cubic-bezier(0.05, 0.7, 0.1, 1))',
+              'opacity var(--m3-spring-default-effects-duration, 200ms) var(--m3-spring-default-effects, linear)',
+            ].join(', '),
       }}
     >
       <div style={{ minHeight: 0, overflow: 'hidden' }}>{children}</div>

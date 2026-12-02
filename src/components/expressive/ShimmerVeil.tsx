@@ -1,8 +1,12 @@
 import { argbFromHex, Blend, hexFromArgb, Hct } from '@material/material-color-utilities';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { prefersReducedMotion } from '../../theme/motion';
 import { useM3Theme } from '../../theme/ThemeContext';
 import { attachFlowField, type FlowFieldHandle, type RainbowStop } from './flowField';
+
+function isLowEndDevice(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+}
 
 /**
  * Loading veil in the spirit of Circle to Search: a translucent haze colored by the active M3
@@ -69,8 +73,10 @@ function grainTile(): string {
 const EXIT_MS = 1100;
 const TILE_EXIT_MS = 1000;
 const SURFACE_EXIT_MS = 560;
+const LOW_END_EXIT_MS = 200;
+const ENTER_FADE_MS = 160;
 
-export const ShimmerVeil: React.FC<{
+export interface ShimmerVeilProps {
   active: boolean;
   /** Corner radius of the covered area (the veil clips to it). */
   radius?: number | string;
@@ -86,13 +92,61 @@ export const ShimmerVeil: React.FC<{
   tile?: boolean;
   /** Fires whenever the veil mounts or finishes fading out and unmounts. */
   onMountedChange?: (mounted: boolean) => void;
-}> = ({ active, radius = 0, compact = false, surface = false, tile = false, onMountedChange }) => {
-  const { tokens, effectiveIsDark } = useM3Theme();
-  const rootRef = useRef<HTMLDivElement>(null);
-  const flowHandleRef = useRef<FlowFieldHandle | null>(null);
+}
+
+/**
+ * Thin outer shell: returns `null` when inactive/unmounted BEFORE subscribing to ThemeContext or
+ * running any HCT `useMemo` math, so idle `ShimmerVeil` instances cost 0ms on theme changes.
+ */
+export const ShimmerVeil: React.FC<ShimmerVeilProps> = ({
+  active,
+  radius = 0,
+  compact = false,
+  surface = false,
+  tile = false,
+  onMountedChange,
+}) => {
   const [mounted, setMounted] = useState(active);
   const onMountedChangeRef = useRef(onMountedChange);
   onMountedChangeRef.current = onMountedChange;
+
+  useEffect(() => {
+    if (active) setMounted(true);
+  }, [active]);
+
+  useEffect(() => {
+    onMountedChangeRef.current?.(mounted);
+  }, [mounted]);
+
+  if (!mounted) return null;
+
+  return (
+    <ShimmerVeilInner
+      active={active}
+      radius={radius}
+      compact={compact}
+      surface={surface}
+      tile={tile}
+      onExitComplete={() => setMounted(false)}
+    />
+  );
+};
+
+const ShimmerVeilInner: React.FC<{
+  active: boolean;
+  radius: number | string;
+  compact: boolean;
+  surface: boolean;
+  tile: boolean;
+  onExitComplete: () => void;
+}> = ({ active, radius, compact, surface, tile, onExitComplete }) => {
+  const { tokens, effectiveIsDark } = useM3Theme();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const flowHandleRef = useRef<FlowFieldHandle | null>(null);
+  const enterAnimRef = useRef<Animation | null>(null);
+  const onExitCompleteRef = useRef(onExitComplete);
+  onExitCompleteRef.current = onExitComplete;
+  const lowEnd = isLowEndDevice();
 
   const themePalette = useMemo(() => {
     const baseAlpha = compact ? (effectiveIsDark ? 0.14 : 0.18) : surface ? (effectiveIsDark ? 0.22 : 0.24) : effectiveIsDark ? 0.28 : 0.3;
@@ -143,24 +197,42 @@ export const ShimmerVeil: React.FC<{
   );
   const radiusPx = useMemo(() => parseRadiusPx(radius), [radius]);
 
-  useEffect(() => {
-    onMountedChangeRef.current?.(mounted);
-  }, [mounted]);
+  // Smooth opacity fade-in when the veil appears (prevents a dry snap-in after the 140ms delay).
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!active || !root || prefersReducedMotion() || typeof root.animate !== 'function') return;
+    enterAnimRef.current?.cancel();
+    const enterAnim = root.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: ENTER_FADE_MS,
+      easing: 'ease-out',
+      fill: 'backwards',
+    });
+    enterAnimRef.current = enterAnim;
+    const clearIfCurrent = () => {
+      if (enterAnimRef.current === enterAnim) enterAnimRef.current = null;
+    };
+    enterAnim.finished.catch(() => {}).finally(clearIfCurrent);
+    return () => {
+      enterAnim.cancel();
+      clearIfCurrent();
+    };
+  }, [active]);
 
   useEffect(() => {
     if (active) {
-      setMounted(true);
       flowHandleRef.current?.setExitProgress(-1);
       flowHandleRef.current?.setSpeedScale(1);
       const root = rootRef.current;
-      if (root) {
-        root.getAnimations({ subtree: true }).forEach((a) => a.updatePlaybackRate(1));
+      if (root && !lowEnd) {
+        root.getAnimations({ subtree: true }).forEach((a) => {
+          if (a !== enterAnimRef.current) a.updatePlaybackRate(1);
+        });
       }
       return;
     }
     const root = rootRef.current;
     if (!root || prefersReducedMotion()) {
-      setMounted(false);
+      onExitCompleteRef.current();
       return;
     }
     let cancelled = false;
@@ -172,6 +244,25 @@ export const ShimmerVeil: React.FC<{
     // while the animated GIF starts playing immediately underneath.
     startRaf = requestAnimationFrame(() => {
       if (cancelled) return;
+
+      const startOpacity = parseFloat(getComputedStyle(root).opacity);
+      const fromOpacity = Number.isFinite(startOpacity) ? Math.max(0, Math.min(1, startOpacity)) : 1;
+      enterAnimRef.current?.cancel();
+      enterAnimRef.current = null;
+
+      // Low-end fast exit: single compositor opacity fade without per-frame canvas/brake rAF loops.
+      if (lowEnd) {
+        fade = root.animate([{ opacity: fromOpacity }, { opacity: 0 }], {
+          duration: LOW_END_EXIT_MS,
+          easing: 'ease-out',
+          fill: 'forwards',
+        });
+        fade.onfinish = () => {
+          if (!cancelled) onExitCompleteRef.current();
+        };
+        return;
+      }
+
       if (tile) {
         // 1-second 3-phase dissolve driven directly inside the tile canvas:
         // rainbow rushes inward -> swirls & mixes with the Monet clouds -> rapid random burst outward.
@@ -192,7 +283,7 @@ export const ShimmerVeil: React.FC<{
           if (t < 1) {
             frame = requestAnimationFrame(driveExit);
           } else {
-            setMounted(false);
+            onExitCompleteRef.current();
           }
         };
         flowHandleRef.current?.setExitProgress(0);
@@ -202,7 +293,7 @@ export const ShimmerVeil: React.FC<{
 
       const exitMs = surface ? SURFACE_EXIT_MS : EXIT_MS;
       const easing = surface ? 'cubic-bezier(0.25, 0.1, 0.25, 1)' : 'cubic-bezier(0.05, 0.7, 0.1, 1)';
-      fade = root.animate([{ opacity: 1 }, { opacity: 0 }], {
+      fade = root.animate([{ opacity: fromOpacity }, { opacity: 0 }], {
         duration: exitMs,
         easing,
         fill: 'forwards',
@@ -220,7 +311,7 @@ export const ShimmerVeil: React.FC<{
         frame = requestAnimationFrame(brake);
       }
       fade.onfinish = () => {
-        if (!cancelled) setMounted(false);
+        if (!cancelled) onExitCompleteRef.current();
       };
     });
     return () => {
@@ -229,15 +320,15 @@ export const ShimmerVeil: React.FC<{
       cancelAnimationFrame(frame);
       fade?.cancel();
     };
-  }, [active, surface, tile]);
+  }, [active, surface, tile, lowEnd]);
 
-  if (!mounted) return null;
   const reduced = prefersReducedMotion();
+  const staticMode = reduced || lowEnd;
   return (
     <div
       ref={rootRef}
       aria-hidden="true"
-      className={`n2sac-veil${compact ? ' n2sac-veil--compact' : ''}${surface ? ' n2sac-veil--surface' : ''}${tile ? ' n2sac-veil--tile' : ''}${reduced ? ' n2sac-veil--static' : ''}`}
+      className={`n2sac-veil${compact ? ' n2sac-veil--compact' : ''}${surface ? ' n2sac-veil--surface' : ''}${tile ? ' n2sac-veil--tile' : ''}${staticMode ? ' n2sac-veil--static' : ''}`}
       style={{
         borderRadius: radius,
         background: tile ? 'transparent' : themePalette.base,
@@ -250,14 +341,16 @@ export const ShimmerVeil: React.FC<{
           rainbowStops={rainbowStops}
           radiusPx={radiusPx}
           isDark={effectiveIsDark}
-          reduced={reduced}
+          reduced={staticMode}
           handleRef={flowHandleRef}
         />
       ) : (
         <div className="n2sac-veil__haze" style={{ background: themePalette.haze }} />
       )}
-      {!tile && <div className="n2sac-veil__sweep" style={{ background: themePalette.sweep }} />}
-      {((!compact && !surface) || tile) && <div className="n2sac-veil__grain" style={{ backgroundImage: `url(${grainTile()})` }} />}
+      {!tile && !lowEnd && <div className="n2sac-veil__sweep" style={{ background: themePalette.sweep }} />}
+      {!lowEnd && ((!compact && !surface) || tile) && (
+        <div className="n2sac-veil__grain" style={{ backgroundImage: `url(${grainTile()})` }} />
+      )}
     </div>
   );
 };

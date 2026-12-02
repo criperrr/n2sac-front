@@ -102,11 +102,25 @@ export function spring(token: SpringToken): { easing: string; duration: number }
   return { easing: token.endsWith('Spatial') ? EASING.emphasizedDecelerate : EASING.standard, duration };
 }
 
+const EXPRESSIVE_SPRINGS = {
+  'less-springy': { dampingRatio: 0.52, stiffness: 280, fallbackDuration: 320 },
+  springy: { dampingRatio: 0.38, stiffness: 260, fallbackDuration: 380 },
+  'aperture-focus': { dampingRatio: 0.75, stiffness: 400, fallbackDuration: 280 },
+} as const;
+
 /** Exposes the spring tokens to CSS as `--m3-spring-<token>` / `--m3-spring-<token>-duration`. */
 export function installMotionTokens(root: HTMLElement = document.documentElement): void {
   (Object.keys(SPRING) as SpringToken[]).forEach((token) => {
     const name = token.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
     const { easing, duration } = spring(token);
+    root.style.setProperty(`--m3-spring-${name}`, easing);
+    root.style.setProperty(`--m3-spring-${name}-duration`, `${duration}ms`);
+  });
+  (Object.keys(EXPRESSIVE_SPRINGS) as Array<keyof typeof EXPRESSIVE_SPRINGS>).forEach((name) => {
+    const { dampingRatio, stiffness, fallbackDuration } = EXPRESSIVE_SPRINGS[name];
+    const { easing, duration } = supportsLinearEasing
+      ? springToCss(dampingRatio, stiffness)
+      : { easing: EASING.emphasizedDecelerate, duration: fallbackDuration };
     root.style.setProperty(`--m3-spring-${name}`, easing);
     root.style.setProperty(`--m3-spring-${name}-duration`, `${duration}ms`);
   });
@@ -181,21 +195,18 @@ export function animateSharedAxisX(
  */
 export function animateOverlayPageTransition(el: HTMLElement, role: 'enter' | 'leave'): Animation {
   el.style.transformOrigin = 'center center';
+  el.style.willChange = 'transform, opacity';
   const shift = `${Math.round((typeof window !== 'undefined' ? window.innerWidth : 400) * 0.3)}px`;
 
   if (role === 'enter') {
+    // Keep borderRadius & boxShadow static during the GPU-composited transform/opacity flight
+    // so the browser never repaints the full-screen page on every frame.
+    el.style.borderRadius = '24px';
+    el.style.boxShadow = '0 14px 36px rgba(0, 0, 0, 0.28)';
     const spatial = el.animate(
       [
-        {
-          transform: `translate3d(${shift}, 0, 0) scale(0.88)`,
-          borderRadius: '28px',
-          boxShadow: '0 18px 48px rgba(0, 0, 0, 0.35)',
-        },
-        {
-          transform: 'translate3d(0, 0, 0) scale(1)',
-          borderRadius: '0px',
-          boxShadow: '0 0 0 rgba(0, 0, 0, 0)',
-        },
+        { transform: `translate3d(${shift}, 0, 0) scale(0.88)` },
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
       ],
       { duration: 360, easing: EASING.emphasizedDecelerate, fill: 'backwards' }
     );
@@ -207,24 +218,29 @@ export function animateOverlayPageTransition(el: HTMLElement, role: 'enter' | 'l
       ],
       { duration: 360, easing: EASING.linear, fill: 'backwards' }
     );
+    spatial.finished
+      .catch(() => {})
+      .finally(() => {
+        el.style.borderRadius = '';
+        el.style.boxShadow = '';
+        el.style.willChange = '';
+      });
     return spatial;
   }
 
-  return el.animate(
+  el.style.borderRadius = '24px';
+  el.style.boxShadow = '0 14px 36px rgba(0, 0, 0, 0.28)';
+  const leaveAnim = el.animate(
     [
-      {
-        transform: 'translate3d(0, 0, 0) scale(1)',
-        borderRadius: '0px',
-        boxShadow: '0 0 0 rgba(0, 0, 0, 0)',
-        opacity: 1,
-      },
-      {
-        transform: `translate3d(${shift}, 0, 0) scale(0.88)`,
-        borderRadius: '28px',
-        boxShadow: '0 18px 48px rgba(0, 0, 0, 0.35)',
-        opacity: 0,
-      },
+      { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+      { transform: `translate3d(${shift}, 0, 0) scale(0.88)`, opacity: 0 },
     ],
     { duration: 240, easing: 'cubic-bezier(0.1, 0.1, 0, 1)', fill: 'forwards' }
   );
+  leaveAnim.finished
+    .catch(() => {})
+    .finally(() => {
+      el.style.willChange = '';
+    });
+  return leaveAnim;
 }

@@ -41,6 +41,7 @@ import type {
   CohortHighlightItem,
 } from '../api/types';
 import { useM3Theme } from '../theme/ThemeContext';
+import type { M3ColorTokens } from '../theme/materialYou';
 import {
   EnhancedConnectedButtonGroup,
   EnhancedMorphButton,
@@ -53,7 +54,384 @@ import { MorphingLoadingState, shapePaths } from './expressive/ShapeMorph';
 import { ClassroomComparisonPanel } from './ClassroomComparisonPanel';
 
 const SUBJECT_SEARCH_DEBOUNCE_MS = 280;
+const INITIAL_CLASSROOM_ROWS_DEFAULT = 10;
+const INITIAL_CLASSROOM_ROWS_LOW_END = 6;
+const CLASSROOM_ROWS_PER_IDLE = 16;
 const CROWN_HALO_PATH = shapePaths(49)[0]!;
+
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
+const ClassroomMetricValue: React.FC<{
+  value: number;
+  decimals?: number;
+  prefix?: string;
+  showPlusSign?: boolean;
+  animate: boolean;
+}> = ({ value, decimals = 2, prefix = '', showPlusSign = false, animate }) => {
+  if (animate) {
+    return <RevealNumber value={value} decimals={decimals} prefix={prefix} showPlusSign={showPlusSign} />;
+  }
+  const sign = showPlusSign && value > 0.01 ? '+' : '';
+  return (
+    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+      {`${prefix}${sign}${value.toFixed(decimals)}`}
+    </span>
+  );
+};
+
+const ClassroomLeaderboardRow = React.memo<{
+  entry: ClassroomLeaderboardEntry;
+  index: number;
+  total: number;
+  selected: boolean;
+  canCompare: boolean;
+  activeSortBy: ClassroomRankingSortBy;
+  expectedSubjectsCount: number;
+  tokens: M3ColorTokens;
+  isMaterialYou: boolean;
+  animateNumber: boolean;
+  disableCardAnim: boolean;
+  onToggleClass: (classCode: string) => void;
+  onSelectClass: (classCode: string) => void;
+}>(
+  ({
+    entry,
+    index,
+    total,
+    selected,
+    canCompare,
+    activeSortBy,
+    expectedSubjectsCount,
+    tokens,
+    isMaterialYou,
+    animateNumber,
+    disableCardAnim,
+    onToggleClass,
+    onSelectClass,
+  }) => {
+    const minQuorum = entry.modality === 'integrado' ? 3 : 2;
+    const missingQuorum = entry.active_students_count < minQuorum;
+    const isLeader = entry.rank === 1 && !entry.is_provisional;
+
+    const handleCardClick = useMemo(
+      () => (canCompare ? () => onToggleClass(entry.class_code) : undefined),
+      [canCompare, entry.class_code, onToggleClass]
+    );
+
+    const cardStyle = useMemo<React.CSSProperties>(() => {
+      const base: React.CSSProperties = isLeader
+        ? {
+            padding: '18px 18px',
+            backgroundImage: `linear-gradient(120deg, ${tokens.gradeWarningContainer}, ${tokens.surfaceContainerLow} 62%)`,
+            border: `1.5px solid ${tokens.gradeWarning}`,
+            boxShadow: `0 10px 28px -14px ${tokens.gradeWarning}`,
+          }
+        : {
+            padding: '14px 18px',
+            contentVisibility: 'auto',
+            containIntrinsicSize: 'auto 88px',
+          };
+      if (disableCardAnim) {
+        base.animation = 'none';
+      }
+      return base;
+    }, [isLeader, disableCardAnim, tokens.gradeWarningContainer, tokens.surfaceContainerLow, tokens.gradeWarning]);
+
+    const metricNode = (() => {
+      switch (activeSortBy) {
+        case 'momentum': {
+          const mom = entry.momentum_delta ?? null;
+          const momColor =
+            mom === null
+              ? tokens.onSurfaceVariant
+              : mom > 0.05
+                ? tokens.gradeSuccess
+                : mom < -0.05
+                  ? tokens.error
+                  : tokens.primary;
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Evolução
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: momColor }}>
+                {mom !== null ? (
+                  <ClassroomMetricValue value={mom} decimals={2} showPlusSign animate={animateNumber} />
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                M.T. {entry.official_average.toFixed(2)}
+              </div>
+            </div>
+          );
+        }
+        case 'consistency': {
+          const std = entry.consistency_stddev ?? null;
+          const cScore = entry.consistency_score ?? null;
+          if (cScore !== null) {
+            const clamped = Math.max(0, Math.min(10, cScore));
+            return (
+              <div style={{ textAlign: 'right' }}>
+                <div
+                  title="Índice de constância CARA de 0,00 a 10,00 entre as matérias da sala"
+                  style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+                >
+                  Índice
+                </div>
+                <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                  <ClassroomMetricValue value={clamped} decimals={2} animate={animateNumber} />
+                </div>
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  {std !== null ? `±${std.toFixed(2)} • ` : ''}M.T. {entry.official_average.toFixed(2)}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Desvio
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
+                {std !== null ? (
+                  <ClassroomMetricValue value={std} decimals={2} prefix="±" animate={animateNumber} />
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                M.T. {entry.official_average.toFixed(2)}
+              </div>
+            </div>
+          );
+        }
+        case 'raw_average':
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div
+                title="Média aritmética bruta das Médias da Turma (M.T.) oficiais no recorte selecionado"
+                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+              >
+                Média Bruta
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                <ClassroomMetricValue value={entry.official_average} decimals={2} animate={animateNumber} />
+              </div>
+              {entry.calibrated_score != null && (
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  Score CTI {Math.max(0, Math.min(10, entry.calibrated_score)).toFixed(2)}
+                </div>
+              )}
+            </div>
+          );
+        case 'official_average':
+        default:
+          if (entry.calibrated_score != null) {
+            const clamped = Math.max(0, Math.min(10, entry.calibrated_score));
+            return (
+              <div style={{ textAlign: 'right' }}>
+                <div
+                  title="Score CTI de 0,00 a 10,00: média oficial (M.T.) calibrada pela dificuldade das matérias compartilhadas entre cursos"
+                  style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
+                >
+                  Score CTI
+                </div>
+                <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
+                  <ClassroomMetricValue value={clamped} decimals={2} animate={animateNumber} />
+                </div>
+                <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
+                  M.T. {entry.official_average.toFixed(2)}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
+                Média M.T.
+              </div>
+              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
+                <ClassroomMetricValue value={entry.official_average} decimals={2} animate={animateNumber} />
+              </div>
+            </div>
+          );
+      }
+    })();
+
+    return (
+      <ExpressiveSegmentedCard
+        index={index}
+        total={total}
+        selected={entry.is_my_class || selected}
+        onClick={handleCardClick}
+        style={cardStyle}
+      >
+        {isLeader && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              marginBottom: 10,
+              fontSize: '0.7rem',
+              fontWeight: 800,
+              letterSpacing: '0.08em',
+              textTransform: 'uppercase',
+              color: tokens.gradeWarning,
+            }}
+          >
+            <Crown size={14} strokeWidth={2.6} /> {crownLabelForSort(activeSortBy)}
+          </div>
+        )}
+
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 200px' }}>
+            <span
+              style={{
+                position: 'relative',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: isLeader ? 52 : 42,
+                height: isLeader ? 52 : 42,
+                borderRadius: isMaterialYou ? 16 : 10,
+                backgroundColor: entry.is_my_class
+                  ? tokens.primaryContainer
+                  : isLeader
+                    ? tokens.gradeWarningContainer
+                    : tokens.surfaceContainerHighest,
+                color: entry.is_my_class
+                  ? tokens.onPrimaryContainer
+                  : isLeader
+                    ? tokens.gradeWarning
+                    : tokens.onSurface,
+                fontWeight: 900,
+                fontSize: isLeader ? '1.15rem' : '0.96rem',
+                flexShrink: 0,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {isLeader && (
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 100 100"
+                  className="n2sac-crown-halo"
+                  style={{ position: 'absolute', inset: -4, width: 'calc(100% + 8px)', height: 'calc(100% + 8px)', pointerEvents: 'none' }}
+                >
+                  <path d={CROWN_HALO_PATH} fill={tokens.gradeWarning} opacity={0.28} />
+                </svg>
+              )}
+              <span style={{ position: 'relative' }}>#{entry.rank}</span>
+            </span>
+
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 800, fontSize: '1.02rem' }}>{entry.class_code}</span>
+                <span
+                  style={{
+                    padding: '2px 8px',
+                    borderRadius: isMaterialYou ? 999 : 6,
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    backgroundColor: tokens.surfaceContainerHighest,
+                    color: tokens.onSurfaceVariant,
+                  }}
+                >
+                  {courseLabel(entry.course_family)} • {modalityLabel(entry.modality)}
+                </span>
+                {entry.is_tied && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.surfaceContainerHighest,
+                      color: tokens.onSurfaceVariant,
+                    }}
+                  >
+                    Empate
+                  </span>
+                )}
+                {entry.is_provisional && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.gradeWarningContainer,
+                      color: tokens.onGradeWarningContainer,
+                    }}
+                  >
+                    {missingQuorum
+                      ? `Quórum (${entry.active_students_count}/${minQuorum} alunos)`
+                      : `Parcial (${entry.subjects_count}/${expectedSubjectsCount} mat.)`}
+                  </span>
+                )}
+                {entry.is_my_class && (
+                  <span
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: isMaterialYou ? 999 : 6,
+                      fontSize: '0.7rem',
+                      fontWeight: 700,
+                      backgroundColor: tokens.primaryContainer,
+                      color: tokens.onPrimaryContainer,
+                    }}
+                  >
+                    Sua Sala
+                  </span>
+                )}
+              </div>
+
+              <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant, marginTop: 3 }}>
+                {entry.subjects_count} matérias • {entry.active_students_count}{' '}
+                {entry.active_students_count === 1 ? 'aluno no app' : 'alunos no app'}
+                {entry.best_subject && (
+                  <>
+                    {' • '}
+                    <span style={{ color: tokens.gradeSuccess, fontWeight: 600 }}>
+                      <Sparkles size={11} style={{ verticalAlign: '-1px', marginRight: 2 }} />
+                      {entry.best_subject.name} ({entry.best_subject.average.toFixed(1)})
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            {metricNode}
+            {canCompare && (
+              <div onClick={(event) => event.stopPropagation()}>
+                <EnhancedMorphButton
+                  size="sm"
+                  variant={selected ? 'filled' : 'tonal'}
+                  icon={<Swords size={13} />}
+                  onClick={() => onSelectClass(entry.class_code)}
+                >
+                  Comparar
+                </EnhancedMorphButton>
+              </div>
+            )}
+          </div>
+        </div>
+      </ExpressiveSegmentedCard>
+    );
+  }
+);
 
 function courseLabel(family: ClassroomCourseFamily): string {
   switch (family) {
@@ -264,6 +642,64 @@ export const ClassroomRankingView: React.FC<{
     setSelectedPeerClass(null);
   }, []);
 
+  const lowEnd = isLowEndDevice();
+  const initialRows = lowEnd ? INITIAL_CLASSROOM_ROWS_LOW_END : INITIAL_CLASSROOM_ROWS_DEFAULT;
+  const { qualifiedEntries, provisionalEntries } = useMemo(() => {
+    const list = data?.leaderboard ?? [];
+    const qualified: ClassroomLeaderboardEntry[] = [];
+    const provisional: ClassroomLeaderboardEntry[] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const e = list[i]!;
+      if (e.is_provisional) provisional.push(e);
+      else qualified.push(e);
+    }
+    return { qualifiedEntries: qualified, provisionalEntries: provisional };
+  }, [data?.leaderboard]);
+
+  const totalEntries = qualifiedEntries.length + provisionalEntries.length;
+  const [renderCount, setRenderCount] = useState(initialRows);
+  const leaderboardKey = `${scope}:${sortBy}:${String(commonOnly)}:${String(selectedYear)}:${bimester}:${debouncedSubject}`;
+  useEffect(() => {
+    setRenderCount(initialRows);
+    if (totalEntries <= initialRows) return;
+    let cancelled = false;
+    let handle = 0;
+    const idle = (cb: () => void) =>
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback(cb, { timeout: 300 })
+        : window.setTimeout(cb, 64);
+    const cancel = (h: number) =>
+      typeof window.cancelIdleCallback === 'function'
+        ? window.cancelIdleCallback(h)
+        : window.clearTimeout(h);
+    const grow = () => {
+      if (cancelled) return;
+      startTransition(() => {
+        setRenderCount((n) => {
+          const next = Math.min(totalEntries, n + CLASSROOM_ROWS_PER_IDLE);
+          if (next < totalEntries) handle = idle(grow);
+          return next;
+        });
+      });
+    };
+    const settleTimer = window.setTimeout(() => {
+      if (!cancelled) handle = idle(grow);
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(settleTimer);
+      if (handle) cancel(handle);
+    };
+  }, [leaderboardKey, totalEntries, initialRows]);
+
+  const handleToggleClass = useCallback((code: string) => {
+    setSelectedPeerClass((prev) => (prev === code ? null : code));
+  }, []);
+
+  const handleSelectClass = useCallback((code: string) => {
+    setSelectedPeerClass(code);
+  }, []);
+
   const comparisonLoading = selectedPeerClass !== null && (peerLoading || (!comparison && !comparisonError));
   const comparisonEyebrow = data
     ? `${data.bimester ? `${data.bimester}º Bimestre` : 'Ano todo'} • ${data.school_year}`
@@ -279,121 +715,6 @@ export const ClassroomRankingView: React.FC<{
       Não foi possível carregar a comparação entre salas agora.
     </div>
   );
-
-  const renderPrimaryMetric = (entry: ClassroomLeaderboardEntry) => {
-    switch (activeSortBy) {
-      case 'momentum': {
-        const mom = entry.momentum_delta ?? null;
-        const momColor =
-          mom === null
-            ? tokens.onSurfaceVariant
-            : mom > 0.05
-              ? tokens.gradeSuccess
-              : mom < -0.05
-                ? tokens.error
-                : tokens.primary;
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Evolução
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: momColor }}>
-              {mom !== null ? <RevealNumber value={mom} decimals={2} showPlusSign /> : '—'}
-            </div>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-              M.T. {entry.official_average.toFixed(2)}
-            </div>
-          </div>
-        );
-      }
-      case 'consistency': {
-        const std = entry.consistency_stddev ?? null;
-        const cScore = entry.consistency_score ?? null;
-        if (cScore !== null) {
-          const clamped = Math.max(0, Math.min(10, cScore));
-          return (
-            <div style={{ textAlign: 'right' }}>
-              <div
-                title="Índice de constância CARA de 0,00 a 10,00 entre as matérias da sala"
-                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-              >
-                Índice
-              </div>
-              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-                <RevealNumber value={clamped} decimals={2} />
-              </div>
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                {std !== null ? `±${std.toFixed(2)} • ` : ''}M.T. {entry.official_average.toFixed(2)}
-              </div>
-            </div>
-          );
-        }
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Desvio
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
-              {std !== null ? <RevealNumber value={std} decimals={2} prefix="±" /> : '—'}
-            </div>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-              M.T. {entry.official_average.toFixed(2)}
-            </div>
-          </div>
-        );
-      }
-      case 'raw_average':
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div
-              title="Média aritmética bruta das Médias da Turma (M.T.) oficiais no recorte selecionado"
-              style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-            >
-              Média Bruta
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-              <RevealNumber value={entry.official_average} decimals={2} />
-            </div>
-            {entry.calibrated_score != null && (
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                Score CTI {Math.max(0, Math.min(10, entry.calibrated_score)).toFixed(2)}
-              </div>
-            )}
-          </div>
-        );
-      case 'official_average':
-      default:
-        if (entry.calibrated_score != null) {
-          const clamped = Math.max(0, Math.min(10, entry.calibrated_score));
-          return (
-            <div style={{ textAlign: 'right' }}>
-              <div
-                title="Score CTI de 0,00 a 10,00: média oficial (M.T.) calibrada pela dificuldade das matérias compartilhadas entre cursos"
-                style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}
-              >
-                Score CTI
-              </div>
-              <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary, fontVariantNumeric: 'tabular-nums' }}>
-                <RevealNumber value={clamped} decimals={2} />
-              </div>
-              <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, fontVariantNumeric: 'tabular-nums' }}>
-                M.T. {entry.official_average.toFixed(2)}
-              </div>
-            </div>
-          );
-        }
-        return (
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.68rem', color: tokens.onSurfaceVariant, textTransform: 'uppercase' }}>
-              Média M.T.
-            </div>
-            <div style={{ fontWeight: 800, fontSize: '1.15rem', color: tokens.primary }}>
-              <RevealNumber value={entry.official_average} decimals={2} />
-            </div>
-          </div>
-        );
-    }
-  };
 
   return (
     <div onClickCapture={capturePeerOrigin} style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 16 : 14 }}>
@@ -955,262 +1276,96 @@ export const ClassroomRankingView: React.FC<{
             </div>
           </div>
         ) : (
-          (() => {
-            const qualifiedEntries = data.leaderboard.filter((e) => !e.is_provisional);
-            const provisionalEntries = data.leaderboard.filter((e) => Boolean(e.is_provisional));
+          <>
+            {qualifiedEntries.slice(0, renderCount).map((entry, idx) => (
+              <ClassroomLeaderboardRow
+                key={entry.class_code}
+                entry={entry}
+                index={idx}
+                total={qualifiedEntries.length}
+                selected={selectedPeerClass === entry.class_code}
+                canCompare={Boolean(effectiveClassCode && !entry.is_my_class)}
+                activeSortBy={activeSortBy}
+                expectedSubjectsCount={data.expected_subjects_count}
+                tokens={tokens}
+                isMaterialYou={isMaterialYou}
+                animateNumber={!lowEnd && idx < 3}
+                disableCardAnim={lowEnd || idx >= initialRows}
+                onToggleClass={handleToggleClass}
+                onSelectClass={handleSelectClass}
+              />
+            ))}
 
-            const renderClassroomCard = (entry: ClassroomLeaderboardEntry, idx: number, total: number) => {
-              const canCompare = Boolean(effectiveClassCode && !entry.is_my_class);
-              const minQuorum = entry.modality === 'integrado' ? 3 : 2;
-              const missingQuorum = entry.active_students_count < minQuorum;
-              return (
-                <ExpressiveSegmentedCard
-                  key={entry.class_code}
-                  index={idx}
-                  total={total}
-                  selected={entry.is_my_class || selectedPeerClass === entry.class_code}
-                  onClick={
-                    canCompare
-                      ? () => setSelectedPeerClass((prev) => (prev === entry.class_code ? null : entry.class_code))
-                      : undefined
-                  }
-                  style={
-                    entry.rank === 1 && !entry.is_provisional
-                      ? {
-                          padding: '18px 18px',
-                          backgroundImage: `linear-gradient(120deg, ${tokens.gradeWarningContainer}, ${tokens.surfaceContainerLow} 62%)`,
-                          border: `1.5px solid ${tokens.gradeWarning}`,
-                          boxShadow: `0 10px 28px -14px ${tokens.gradeWarning}`,
-                        }
-                      : {
-                          padding: '14px 18px',
-                          contentVisibility: 'auto',
-                          containIntrinsicSize: 'auto 88px',
-                        }
-                  }
-                >
-                  {entry.rank === 1 && !entry.is_provisional && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        marginBottom: 10,
-                        fontSize: '0.7rem',
-                        fontWeight: 800,
-                        letterSpacing: '0.08em',
-                        textTransform: 'uppercase',
-                        color: tokens.gradeWarning,
-                      }}
-                    >
-                      <Crown size={14} strokeWidth={2.6} /> {crownLabelForSort(activeSortBy)}
-                    </div>
-                  )}
-
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 200px' }}>
-                      <span
-                        style={{
-                          position: 'relative',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: entry.rank === 1 && !entry.is_provisional ? 52 : 42,
-                          height: entry.rank === 1 && !entry.is_provisional ? 52 : 42,
-                          borderRadius: isMaterialYou ? 16 : 10,
-                          backgroundColor: entry.is_my_class
-                            ? tokens.primaryContainer
-                            : entry.rank === 1 && !entry.is_provisional
-                              ? tokens.gradeWarningContainer
-                              : tokens.surfaceContainerHighest,
-                          color: entry.is_my_class
-                            ? tokens.onPrimaryContainer
-                            : entry.rank === 1 && !entry.is_provisional
-                              ? tokens.gradeWarning
-                              : tokens.onSurface,
-                          fontWeight: 900,
-                          fontSize: entry.rank === 1 && !entry.is_provisional ? '1.15rem' : '0.96rem',
-                          flexShrink: 0,
-                          fontVariantNumeric: 'tabular-nums',
-                        }}
-                      >
-                        {entry.rank === 1 && !entry.is_provisional && (
-                          <svg
-                            aria-hidden="true"
-                            viewBox="0 0 100 100"
-                            className="n2sac-crown-halo"
-                            style={{ position: 'absolute', inset: -4, width: 'calc(100% + 8px)', height: 'calc(100% + 8px)', pointerEvents: 'none' }}
-                          >
-                            <path d={CROWN_HALO_PATH} fill={tokens.gradeWarning} opacity={0.28} />
-                          </svg>
-                        )}
-                        <span style={{ position: 'relative' }}>#{entry.rank}</span>
-                      </span>
-
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span style={{ fontWeight: 800, fontSize: '1.02rem' }}>{entry.class_code}</span>
-                          <span
-                            style={{
-                              padding: '2px 8px',
-                              borderRadius: isMaterialYou ? 999 : 6,
-                              fontSize: '0.7rem',
-                              fontWeight: 700,
-                              backgroundColor: tokens.surfaceContainerHighest,
-                              color: tokens.onSurfaceVariant,
-                            }}
-                          >
-                            {courseLabel(entry.course_family)} • {modalityLabel(entry.modality)}
-                          </span>
-                          {entry.is_tied && (
-                            <span
-                              style={{
-                                padding: '2px 7px',
-                                borderRadius: isMaterialYou ? 999 : 6,
-                                fontSize: '0.68rem',
-                                fontWeight: 700,
-                                backgroundColor: tokens.surfaceContainerHighest,
-                                color: tokens.onSurfaceVariant,
-                              }}
-                            >
-                              Empate
-                            </span>
-                          )}
-                          {entry.is_provisional && (
-                            <span
-                              style={{
-                                padding: '2px 7px',
-                                borderRadius: isMaterialYou ? 999 : 6,
-                                fontSize: '0.68rem',
-                                fontWeight: 700,
-                                backgroundColor: tokens.gradeWarningContainer,
-                                color: tokens.onGradeWarningContainer,
-                              }}
-                            >
-                              {missingQuorum
-                                ? `Quórum (${entry.active_students_count}/${minQuorum} alunos)`
-                                : `Parcial (${entry.subjects_count}/${data.expected_subjects_count} mat.)`}
-                            </span>
-                          )}
-                          {entry.is_my_class && (
-                            <span
-                              style={{
-                                padding: '2px 7px',
-                                borderRadius: isMaterialYou ? 999 : 6,
-                                fontSize: '0.7rem',
-                                fontWeight: 700,
-                                backgroundColor: tokens.primaryContainer,
-                                color: tokens.onPrimaryContainer,
-                              }}
-                            >
-                              Sua Sala
-                            </span>
-                          )}
-                        </div>
-
-                        <div style={{ fontSize: '0.76rem', color: tokens.onSurfaceVariant, marginTop: 3 }}>
-                          {entry.subjects_count} matérias • {entry.active_students_count}{' '}
-                          {entry.active_students_count === 1 ? 'aluno no app' : 'alunos no app'}
-                          {entry.best_subject && (
-                            <>
-                              {' • '}
-                              <span style={{ color: tokens.gradeSuccess, fontWeight: 600 }}>
-                                <Sparkles size={11} style={{ verticalAlign: '-1px', marginRight: 2 }} />
-                                {entry.best_subject.name} ({entry.best_subject.average.toFixed(1)})
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                      {renderPrimaryMetric(entry)}
-                      {canCompare && (
-                        <div onClick={(event) => event.stopPropagation()}>
-                          <EnhancedMorphButton
-                            size="sm"
-                            variant={selectedPeerClass === entry.class_code ? 'filled' : 'tonal'}
-                            icon={<Swords size={13} />}
-                            onClick={() => setSelectedPeerClass(entry.class_code)}
-                          >
-                            Comparar
-                          </EnhancedMorphButton>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </ExpressiveSegmentedCard>
-              );
-            };
-
-            return (
+            {provisionalEntries.length > 0 && renderCount > qualifiedEntries.length && (
               <>
-                {qualifiedEntries.map((entry, idx) =>
-                  renderClassroomCard(entry, idx, qualifiedEntries.length)
-                )}
-
-                {provisionalEntries.length > 0 && (
-                  <>
-                    <div
-                      role="separator"
-                      aria-label="Turmas provisórias"
+                <div
+                  role="separator"
+                  aria-label="Turmas provisórias"
+                  style={{
+                    marginTop: qualifiedEntries.length > 0 ? 14 : 0,
+                    marginBottom: 4,
+                    padding: '12px 16px',
+                    borderRadius: isMaterialYou ? 20 : 12,
+                    backgroundColor: tokens.surfaceContainer,
+                    border: `1px dashed ${tokens.outlineVariant}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 5,
+                    contentVisibility: 'auto',
+                    containIntrinsicSize: 'auto 110px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <Info size={15} color={tokens.gradeWarning} style={{ flexShrink: 0 }} />
+                    <span style={{ fontWeight: 800, fontSize: '0.82rem', color: tokens.onSurface }}>
+                      Turmas provisórias (aguardando quórum)
+                    </span>
+                    <span
                       style={{
-                        marginTop: qualifiedEntries.length > 0 ? 14 : 0,
-                        marginBottom: 4,
-                        padding: '12px 16px',
-                        borderRadius: isMaterialYou ? 20 : 12,
-                        backgroundColor: tokens.surfaceContainer,
-                        border: `1px dashed ${tokens.outlineVariant}`,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 5,
+                        padding: '1px 8px',
+                        borderRadius: 999,
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        backgroundColor: tokens.gradeWarningContainer,
+                        color: tokens.onGradeWarningContainer,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <Info size={15} color={tokens.gradeWarning} style={{ flexShrink: 0 }} />
-                        <span style={{ fontWeight: 800, fontSize: '0.82rem', color: tokens.onSurface }}>
-                          Turmas provisórias (aguardando quórum)
-                        </span>
-                        <span
-                          style={{
-                            padding: '1px 8px',
-                            borderRadius: 999,
-                            fontSize: '0.68rem',
-                            fontWeight: 700,
-                            backgroundColor: tokens.gradeWarningContainer,
-                            color: tokens.onGradeWarningContainer,
-                          }}
-                        >
-                          {provisionalEntries.length}{' '}
-                          {provisionalEntries.length === 1 ? 'turma' : 'turmas'}
-                        </span>
-                      </div>
-                      <p style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45, color: tokens.onSurfaceVariant }}>
-                        Estas turmas ficam listadas abaixo do ranking oficial — mesmo quando têm Score CTI ou M.T.
-                        maior — porque ainda não atingiram o quórum mínimo de alunos ativos no app (
-                        <strong>≥ 3 no Integrado</strong> ou <strong>≥ 2 no Noturno</strong>) ou cobertura mínima de
-                        matérias lançadas. Assim que mais colegas entrarem ou as notas forem publicadas, a turma sobe
-                        automaticamente para o bloco oficial.
-                      </p>
-                    </div>
+                      {provisionalEntries.length}{' '}
+                      {provisionalEntries.length === 1 ? 'turma' : 'turmas'}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45, color: tokens.onSurfaceVariant }}>
+                    Estas turmas ficam listadas abaixo do ranking oficial — mesmo quando têm Score CTI ou M.T.
+                    maior — porque ainda não atingiram o quórum mínimo de alunos ativos no app (
+                    <strong>≥ 3 no Integrado</strong> ou <strong>≥ 2 no Noturno</strong>) ou cobertura mínima de
+                    matérias lançadas. Assim que mais colegas entrarem ou as notas forem publicadas, a turma sobe
+                    automaticamente para o bloco oficial.
+                  </p>
+                </div>
 
-                    {provisionalEntries.map((entry, idx) =>
-                      renderClassroomCard(entry, idx, provisionalEntries.length)
-                    )}
-                  </>
-                )}
+                {provisionalEntries
+                  .slice(0, Math.max(0, renderCount - qualifiedEntries.length))
+                  .map((entry, idx) => (
+                    <ClassroomLeaderboardRow
+                      key={entry.class_code}
+                      entry={entry}
+                      index={idx}
+                      total={provisionalEntries.length}
+                      selected={selectedPeerClass === entry.class_code}
+                      canCompare={Boolean(effectiveClassCode && !entry.is_my_class)}
+                      activeSortBy={activeSortBy}
+                      expectedSubjectsCount={data.expected_subjects_count}
+                      tokens={tokens}
+                      isMaterialYou={isMaterialYou}
+                      animateNumber={false}
+                      disableCardAnim={true}
+                      onToggleClass={handleToggleClass}
+                      onSelectClass={handleSelectClass}
+                    />
+                  ))}
               </>
-            );
-          })()
+            )}
+          </>
         )}
       </section>
     </div>

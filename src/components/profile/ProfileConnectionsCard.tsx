@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
@@ -56,10 +56,13 @@ const PROVIDERS: OAuthCardDef[] = [
   },
 ];
 
+const isLowEndDevice = (): boolean =>
+  typeof document !== 'undefined' && document.documentElement.classList.contains('n2sac-low-end');
+
 export const ProfileConnectionsCard: React.FC<{
   token: string;
   refreshSignal?: number;
-}> = ({ token, refreshSignal = 0 }) => {
+}> = React.memo(({ token, refreshSignal = 0 }) => {
   const { tokens, isMaterialYou } = useM3Theme();
   const [connections, setConnections] = useState<AccountConnection[]>([]);
   const [loading, setLoading] = useState(true);
@@ -68,6 +71,30 @@ export const ProfileConnectionsCard: React.FC<{
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [bodyMounted, setBodyMounted] = useState(false);
+  const [bodyOpen, setBodyOpen] = useState(false);
+
+  useEffect(() => {
+    if (expanded) {
+      setBodyMounted(true);
+      if (isLowEndDevice()) {
+        setBodyOpen(true);
+        return;
+      }
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setBodyOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setBodyOpen(false);
+    if (isLowEndDevice()) {
+      setBodyMounted(false);
+    }
+  }, [expanded]);
 
   const load = useCallback(async () => {
     try {
@@ -167,7 +194,7 @@ export const ProfileConnectionsCard: React.FC<{
     }
   };
 
-  const connectedMap = new Map(connections.map((c) => [c.provider, c]));
+  const connectedMap = useMemo(() => new Map(connections.map((c) => [c.provider, c])), [connections]);
   const cardRadius = isMaterialYou ? 18 : 12;
 
   return (
@@ -180,6 +207,8 @@ export const ProfileConnectionsCard: React.FC<{
         maxWidth: '100%',
         boxSizing: 'border-box',
         overflow: 'hidden',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 74px',
       }}
     >
       <button
@@ -252,7 +281,16 @@ export const ProfileConnectionsCard: React.FC<{
         />
       </button>
 
-      <div data-no-size-morph className={`nsac-collapse${expanded ? ' is-open' : ''}`}>
+      {bodyMounted && (
+      <div
+        data-no-size-morph
+        className={`nsac-collapse${bodyOpen ? ' is-open' : ''}`}
+        onTransitionEnd={(e) => {
+          if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !expanded) {
+            setBodyMounted(false);
+          }
+        }}
+      >
         <div className="nsac-collapse-inner">
       {notice && (
         <div
@@ -434,6 +472,7 @@ export const ProfileConnectionsCard: React.FC<{
       </div>
         </div>
       </div>
+      )}
     </ExpressiveSegmentedCard>
   );
-};
+});

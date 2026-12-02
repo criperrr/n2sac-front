@@ -535,7 +535,7 @@ public class MainActivity extends BridgeActivity {
         final WebView webView = this.bridge.getWebView();
         if (webView == null) return;
         getWindow().setSoftInputMode(
-            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
         );
         webView.addJavascriptInterface(new Object() {
             @JavascriptInterface
@@ -594,7 +594,7 @@ public class MainActivity extends BridgeActivity {
         lastImeOverlapPx = overlap;
         String js = String.format(
             java.util.Locale.ROOT,
-            "(function(h,a){window.__nsacImeHeight=h;if(!a)document.documentElement.style.setProperty('--nsac-ime-height',h+'px');"
+            "(function(h,a){window.__nsacImeHeight=h;"
                 + "window.dispatchEvent(new CustomEvent('nsac:ime',{detail:{height:h,animating:a}}));})(%.1f,%b);",
             overlap,
             animating

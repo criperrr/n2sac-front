@@ -1,0 +1,34 @@
+# Reusable Maestro Flow: Monet Preset & Theme Stress
+# Recommended fixture: monet-30-presets
+appId: com.cti.n2sac
+---
+- runFlow: open-settings.yaml
+- scrollUntilVisible:
+    element: "Aleatório"
+    direction: DOWN
+    timeout: 8000
+- tapOn: "Aleatório"
+- waitForAnimationToEnd:
+    timeout: 3000
+- scrollUntilVisible:
+    element: "Ver todos os presets salvos.*"
+    direction: DOWN
+    timeout: 8000
+- tapOn: "Ver todos os presets salvos.*"
+- waitForAnimationToEnd:
+    timeout: 3000
+- repeat:
+    times: 3
+    commands:
+      - swipe:
+          direction: UP
+          duration: 220
+- repeat:
+    times: 3
+    commands:
+      - swipe:
+          direction: DOWN
+          duration: 220
+- back
+- waitForAnimationToEnd:
+    timeout: 2000

@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { formatVersionLabel } from '../appVersion';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sun,
   Moon,
@@ -42,11 +42,24 @@ import {
   addOrBumpSavedMonetPreset,
   deleteSavedMonetPreset,
   loadSavedMonetPresets,
+  patchSavedPresetPreviewsSilently,
   renameSavedMonetPreset,
   subscribeSavedMonetPresets,
   type SavedMonetPreset,
+  type SavedPresetSwatch,
 } from '../theme/savedPresets';
 import {
+  PROFILE_AVATAR_PRESET_ID,
+  PROFILE_BANNER_PRESET_ID,
+  loadProfileMediaThemes,
+  subscribeProfileMediaThemes,
+  syncProfileMediaThemeFromDataUrl,
+  type ProfileMediaThemeEntry,
+  type ProfileMediaThemesStore,
+} from '../theme/profileMediaThemes';
+import { fetchUserProfile, loadCachedUserProfile } from '../api/nsacClient';
+import {
+  computePresetPreviewsBatchOffThread,
   generateFullRandomMonetOffThread,
   generateM3TokensOffThread,
 } from '../theme/monetWorkerClient';
@@ -73,9 +86,36 @@ import { useMinimumBusy } from '../theme/motion';
 
 const UNSAVED_RANDOM_PRESET_ID = 'unsaved-random-monet';
 
+const editorialPreviewCache: { light?: SavedPresetSwatch; dark?: SavedPresetSwatch } = {};
+
+function getEditorialPreview(isDark: boolean): SavedPresetSwatch {
+  const key = isDark ? 'dark' : 'light';
+  let cached = editorialPreviewCache[key];
+  if (!cached) {
+    const t = generateM3ColorTokens(EDITORIAL_SEED_HEX, isDark, false, 0, 'editorial');
+    cached = {
+      primary: t.primary,
+      secondary: t.primaryContainer,
+      tertiary: t.onPrimaryContainer,
+    };
+    editorialPreviewCache[key] = cached;
+  }
+  return cached;
+}
+
 export const AdaptiveStudioScreen: React.FC<{
   detectedClassCode: string | null;
-}> = ({ detectedClassCode }) => {
+  token?: string | null;
+  accountId?: number | null;
+  onMonetStudioOpenChange?: (open: boolean) => void;
+  onMonetStudioExitingChange?: (exiting: boolean) => void;
+}> = ({
+  detectedClassCode,
+  token = null,
+  accountId = null,
+  onMonetStudioOpenChange,
+  onMonetStudioExitingChange,
+}) => {
   const {
     settings,
     isMaterialYou,
@@ -108,21 +148,84 @@ export const AdaptiveStudioScreen: React.FC<{
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
   const [latestServer, setLatestServer] = useState<ServerVersionSnapshot>({ version: null, apkVersion: null });
   const [monetStudioOpen, setMonetStudioOpen] = useState(false);
+  const [monetStudioExiting, setMonetStudioExiting] = useState(false);
+  const [belowFoldReady, setBelowFoldReady] = useState(false);
   const [designCtaPressed, setDesignCtaPressed] = useState(false);
   const [savedPresets, setSavedPresets] = useState<SavedMonetPreset[]>(() => loadSavedMonetPresets());
+  const [profileMediaThemes, setProfileMediaThemes] = useState<ProfileMediaThemesStore>(() =>
+    loadProfileMediaThemes()
+  );
   const [presetsModalOpen, setPresetsModalOpen] = useState(false);
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [editingPresetName, setEditingPresetName] = useState('');
   const [randomizingPreset, setRandomizingPreset] = useState(false);
+  const [legacyPresetPreviews, setLegacyPresetPreviews] = useState<
+    Record<string, SavedPresetSwatch>
+  >({});
+  const applyingPresetRef = useRef(0);
+  const onMonetStudioOpenChangeRef = useRef(onMonetStudioOpenChange);
+  onMonetStudioOpenChangeRef.current = onMonetStudioOpenChange;
+  const onMonetStudioExitingChangeRef = useRef(onMonetStudioExitingChange);
+  onMonetStudioExitingChangeRef.current = onMonetStudioExitingChange;
   const isNative = Capacitor.isNativePlatform();
+
+  // Stage heavy below-the-fold cards (swatches grid, shape selectors, background fetches) until
+  // after the PushedPage entrance slide finishes (or immediately on scroll), keeping frame 0 at 60 FPS.
+  useEffect(() => {
+    const reveal = () => startTransition(() => setBelowFoldReady(true));
+    const timer = window.setTimeout(reveal, 260);
+    window.addEventListener('scroll', reveal, { passive: true, capture: true, once: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('scroll', reveal, { capture: true });
+    };
+  }, []);
+
+  useEffect(() => {
+    onMonetStudioOpenChangeRef.current?.(monetStudioOpen);
+    if (!monetStudioOpen) {
+      setMonetStudioExiting(false);
+      onMonetStudioExitingChangeRef.current?.(false);
+    }
+  }, [monetStudioOpen]);
+
+  useEffect(() => {
+    onMonetStudioExitingChangeRef.current?.(monetStudioExiting);
+  }, [monetStudioExiting]);
+
+  useEffect(() => {
+    return () => {
+      onMonetStudioOpenChangeRef.current?.(false);
+      onMonetStudioExitingChangeRef.current?.(false);
+    };
+  }, []);
+
+  // Unfreeze Settings theme immediately when predictive-back starts/commits on MonetStudioPage
+  // so sliding MonetStudio away always reveals the NEW live theme, never the frozen old one.
+  useEffect(() => {
+    if (!monetStudioOpen) return;
+    const onNativeBack = (ev: Event) => {
+      const phase = (ev as CustomEvent<{ phase?: string }>).detail?.phase;
+      if (phase === 'start' || phase === 'commit') {
+        setMonetStudioExiting(true);
+      } else if (phase === 'cancel') {
+        setMonetStudioExiting(false);
+      }
+    };
+    window.addEventListener('nsac:back', onNativeBack);
+    return () => window.removeEventListener('nsac:back', onNativeBack);
+  }, [monetStudioOpen]);
 
   useEffect(() => {
     return subscribeSavedMonetPresets(() => {
-      setSavedPresets(loadSavedMonetPresets());
+      React.startTransition(() => {
+        setSavedPresets(loadSavedMonetPresets());
+      });
     });
   }, []);
 
   useEffect(() => {
+    if (!belowFoldReady) return;
     let cancelled = false;
     void fetchLatestServerVersion().then((snap) => {
       if (!cancelled) setLatestServer(snap);
@@ -130,7 +233,7 @@ export const AdaptiveStudioScreen: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [belowFoldReady]);
 
   const handleCheckUpdates = async () => {
     setCheckingUpdate(true);
@@ -151,38 +254,173 @@ export const AdaptiveStudioScreen: React.FC<{
     }
   };
 
-  const editorialPreview = useMemo(() => {
-    const t = generateM3ColorTokens(EDITORIAL_SEED_HEX, effectiveIsDark, false, 0, 'editorial');
-    return {
-      primary: t.primary,
-      secondary: t.primaryContainer,
-      tertiary: t.onPrimaryContainer,
-    };
-  }, [effectiveIsDark]);
+  const editorialPreview = useMemo(
+    () => (belowFoldReady ? getEditorialPreview(effectiveIsDark) : null),
+    [belowFoldReady, effectiveIsDark]
+  );
 
-  const savedPresetPreviews = useMemo(() => {
-    const map: Record<string, { primary: string; secondary: string; tertiary: string }> = {};
-    for (const p of savedPresets) {
-      const t = generateM3ColorTokens(
-        p.seedHex,
-        effectiveIsDark,
-        false,
-        p.contrastLevel,
-        p.paletteStyle,
-        {
-          chromaScale: p.monetChromaScale,
-          hueShift: p.monetHueShift,
-          toneShift: p.monetToneShift,
-          harmonizeGrades: p.monetHarmonizeGrades,
-        }
-      );
-      map[p.id] = { primary: t.primary, secondary: t.secondary, tertiary: t.tertiary };
+  useEffect(() => {
+    return subscribeProfileMediaThemes(() => {
+      React.startTransition(() => {
+        setProfileMediaThemes(loadProfileMediaThemes());
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!belowFoldReady || (!accountId && !token)) return;
+    let cancelled = false;
+    const cached = accountId ? loadCachedUserProfile(accountId) : null;
+    if (cached) {
+      void syncProfileMediaThemeFromDataUrl('avatar', cached.avatar_data_url);
+      void syncProfileMediaThemeFromDataUrl('banner', cached.banner_data_url);
+      return;
     }
-    return map;
-  }, [savedPresets, effectiveIsDark]);
+    const existing = loadProfileMediaThemes();
+    if ((existing.avatar || existing.banner) || !token) return;
+    void fetchUserProfile(token)
+      .then((data) => {
+        if (cancelled) return;
+        void syncProfileMediaThemeFromDataUrl('avatar', data.avatar_data_url);
+        void syncProfileMediaThemeFromDataUrl('banner', data.banner_data_url);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [belowFoldReady, accountId, token]);
 
-  const applySavedPreset = (preset: SavedMonetPreset, origin?: HTMLElement | null) => {
-    runCircularThemeTransition(origin, () =>
+  const applyProfileMediaTheme = async (
+    presetId: typeof PROFILE_AVATAR_PRESET_ID | typeof PROFILE_BANNER_PRESET_ID,
+    entry: ProfileMediaThemeEntry | undefined,
+    origin?: HTMLElement | null
+  ) => {
+    if (!entry) return;
+    const seq = ++applyingPresetRef.current;
+    const workerResult = await generateM3TokensOffThread({
+      seedHex: entry.seedHex,
+      isDark: effectiveIsDark,
+      isAmoled: effectiveIsAmoled,
+      contrastLevel: 0,
+      style: 'fidelity',
+      advanced: {
+        chromaScale: 1,
+        hueShift: 0,
+        toneShift: 0,
+        harmonizeGrades: true,
+      },
+      includeSchemePreviews: false,
+    });
+    if (seq !== applyingPresetRef.current) return;
+    const cacheKey = buildM3TokenCacheKey(
+      entry.seedHex,
+      effectiveIsDark,
+      effectiveIsAmoled,
+      0,
+      'fidelity',
+      1,
+      0,
+      0,
+      true
+    );
+    primePrecomputedM3Tokens(cacheKey, workerResult.tokens);
+    runCircularThemeTransition(origin, () => {
+      applyM3TokensToRoot(workerResult.tokens);
+      updateSettings({
+        designSystem: 'material-you',
+        presetId,
+        seedHex: entry.seedHex,
+        paletteStyle: 'fidelity',
+        contrastLevel: 0,
+        monetChromaScale: 1,
+        monetHueShift: 0,
+        monetToneShift: 0,
+        monetHarmonizeGrades: true,
+        autoCourseSeed: false,
+        useSystemDynamicColor: false,
+      });
+    });
+  };
+
+  const polarityPrefix = effectiveIsDark ? 'd:' : 'l:';
+
+  // Backfill legacy saved presets that lack cached light/dark swatches off-thread (first 5 prioritized)
+  useEffect(() => {
+    if (!belowFoldReady) return;
+    const missing = savedPresets.filter((p) => !(effectiveIsDark ? p.previewDark : p.previewLight));
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    const visibleIds = new Set(savedPresets.slice(0, 5).map((p) => p.id));
+    const priority = missing.filter((p) => visibleIds.has(p.id));
+    const rest = missing.filter((p) => !visibleIds.has(p.id));
+
+    const commitBatch = (computed: Record<string, SavedPresetSwatch>) => {
+      if (cancelled || Object.keys(computed).length === 0) return;
+      const silentPatch: Record<
+        string,
+        { previewLight?: SavedPresetSwatch; previewDark?: SavedPresetSwatch }
+      > = {};
+      const statePatch: Record<string, SavedPresetSwatch> = {};
+      for (const [id, swatch] of Object.entries(computed)) {
+        silentPatch[id] = effectiveIsDark ? { previewDark: swatch } : { previewLight: swatch };
+        statePatch[`${polarityPrefix}${id}`] = swatch;
+      }
+      patchSavedPresetPreviewsSilently(silentPatch);
+      setLegacyPresetPreviews((prev) => ({ ...prev, ...statePatch }));
+    };
+
+    void (async () => {
+      if (priority.length > 0) {
+        const firstBatch = await computePresetPreviewsBatchOffThread(priority, effectiveIsDark);
+        commitBatch(firstBatch);
+      }
+      if (!cancelled && rest.length > 0) {
+        const restBatch = await computePresetPreviewsBatchOffThread(rest, effectiveIsDark);
+        commitBatch(restBatch);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [belowFoldReady, savedPresets, effectiveIsDark, polarityPrefix]);
+
+  const resolvePresetPreview = (preset: SavedMonetPreset): SavedPresetSwatch | undefined =>
+    (effectiveIsDark ? preset.previewDark : preset.previewLight) ??
+    legacyPresetPreviews[`${polarityPrefix}${preset.id}`];
+
+  const applySavedPreset = async (preset: SavedMonetPreset, origin?: HTMLElement | null) => {
+    const seq = ++applyingPresetRef.current;
+    const workerResult = await generateM3TokensOffThread({
+      seedHex: preset.seedHex,
+      isDark: effectiveIsDark,
+      isAmoled: effectiveIsAmoled,
+      contrastLevel: preset.contrastLevel,
+      style: preset.paletteStyle,
+      advanced: {
+        chromaScale: preset.monetChromaScale,
+        hueShift: preset.monetHueShift,
+        toneShift: preset.monetToneShift,
+        harmonizeGrades: preset.monetHarmonizeGrades,
+      },
+      includeSchemePreviews: false,
+    });
+    if (seq !== applyingPresetRef.current) return;
+    const cacheKey = buildM3TokenCacheKey(
+      preset.seedHex,
+      effectiveIsDark,
+      effectiveIsAmoled,
+      preset.contrastLevel,
+      preset.paletteStyle,
+      preset.monetChromaScale,
+      preset.monetHueShift,
+      preset.monetToneShift,
+      preset.monetHarmonizeGrades
+    );
+    primePrecomputedM3Tokens(cacheKey, workerResult.tokens);
+    runCircularThemeTransition(origin, () => {
+      applyM3TokensToRoot(workerResult.tokens);
       updateSettings({
         designSystem: 'material-you',
         presetId: preset.id,
@@ -195,8 +433,8 @@ export const AdaptiveStudioScreen: React.FC<{
         monetHarmonizeGrades: preset.monetHarmonizeGrades,
         autoCourseSeed: false,
         useSystemDynamicColor: false,
-      })
-    );
+      });
+    });
   };
 
   const handleQuickRandomPreset = async (origin?: HTMLElement | null) => {
@@ -204,22 +442,29 @@ export const AdaptiveStudioScreen: React.FC<{
     setRandomizingPreset(true);
     try {
       const curStyle = settings.paletteStyle === 'editorial' ? 'expressive' : settings.paletteStyle;
-      const next = await generateFullRandomMonetOffThread(curStyle);
-      const advanced = {
-        chromaScale: next.monetChromaScale,
-        hueShift: next.monetHueShift,
-        toneShift: next.monetToneShift,
-        harmonizeGrades: next.monetHarmonizeGrades,
-      };
-      const workerResult = await generateM3TokensOffThread({
-        seedHex: next.seedHex,
+      const next = await generateFullRandomMonetOffThread(curStyle, {
         isDark: effectiveIsDark,
         isAmoled: effectiveIsAmoled,
-        contrastLevel: next.contrastLevel,
-        style: next.paletteStyle,
-        advanced,
         includeSchemePreviews: false,
       });
+      const resolvedTokens =
+        next.tokens ??
+        (
+          await generateM3TokensOffThread({
+            seedHex: next.seedHex,
+            isDark: effectiveIsDark,
+            isAmoled: effectiveIsAmoled,
+            contrastLevel: next.contrastLevel,
+            style: next.paletteStyle,
+            advanced: {
+              chromaScale: next.monetChromaScale,
+              hueShift: next.monetHueShift,
+              toneShift: next.monetToneShift,
+              harmonizeGrades: next.monetHarmonizeGrades,
+            },
+            includeSchemePreviews: false,
+          })
+        ).tokens;
       const cacheKey = buildM3TokenCacheKey(
         next.seedHex,
         effectiveIsDark,
@@ -231,9 +476,9 @@ export const AdaptiveStudioScreen: React.FC<{
         next.monetToneShift,
         next.monetHarmonizeGrades
       );
-      primePrecomputedM3Tokens(cacheKey, workerResult.tokens);
+      primePrecomputedM3Tokens(cacheKey, resolvedTokens);
       runCircularThemeTransition(origin, () => {
-        applyM3TokensToRoot(workerResult.tokens);
+        applyM3TokensToRoot(resolvedTokens);
         updateSettings({
           designSystem: 'material-you',
           presetId: UNSAVED_RANDOM_PRESET_ID,
@@ -258,6 +503,11 @@ export const AdaptiveStudioScreen: React.FC<{
 
   const handleSaveCurrentRandom = () => {
     if (!hasUnsavedRandom) return;
+    const currentSwatch: SavedPresetSwatch = {
+      primary: tokens.primary,
+      secondary: tokens.secondary,
+      tertiary: tokens.tertiary,
+    };
     const saved = addOrBumpSavedMonetPreset({
       seedHex: settings.seedHex,
       paletteStyle: settings.paletteStyle === 'editorial' ? 'expressive' : settings.paletteStyle,
@@ -266,6 +516,7 @@ export const AdaptiveStudioScreen: React.FC<{
       monetHueShift: settings.monetHueShift ?? 0,
       monetToneShift: settings.monetToneShift ?? 0,
       monetHarmonizeGrades: settings.monetHarmonizeGrades ?? true,
+      ...(effectiveIsDark ? { previewDark: currentSwatch } : { previewLight: currentSwatch }),
     });
     updateSettings({ presetId: saved.id });
   };
@@ -278,10 +529,14 @@ export const AdaptiveStudioScreen: React.FC<{
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: isMaterialYou ? 18 : 20 }}>
-      <FreezeThemeContext frozen={monetStudioOpen}>
+      <FreezeThemeContext frozen={monetStudioOpen && !monetStudioExiting}>
       {/* 0. APP UPDATES SECTION (TOP OF CONFIGURAÇÕES) */}
       <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <ExpressiveSegmentedCard index={0} total={1} style={{ padding: isMaterialYou ? '18px 20px' : '20px 24px' }}>
+        <ExpressiveSegmentedCard
+          index={0}
+          total={1}
+          style={{ padding: isMaterialYou ? '18px 20px' : '20px 24px', animation: 'none' }}
+        >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
               <IconShapeContainer size={42} active>
@@ -718,7 +973,10 @@ export const AdaptiveStudioScreen: React.FC<{
             onPointerCancel={() => setDesignCtaPressed(false)}
             onClick={() => {
               setDesignCtaPressed(false);
-              window.setTimeout(() => setMonetStudioOpen(true), 120);
+              window.setTimeout(() => {
+                setMonetStudioExiting(false);
+                setMonetStudioOpen(true);
+              }, 120);
             }}
             style={{
               width: '100%',
@@ -783,8 +1041,12 @@ export const AdaptiveStudioScreen: React.FC<{
                             color: tokens.onPrimary,
                           }}
                         >
-                          {savedPresets.find((p) => p.id === settings.presetId)?.name ??
-                            settings.seedHex}
+                          {settings.presetId === PROFILE_AVATAR_PRESET_ID
+                            ? 'Sua foto de perfil'
+                            : settings.presetId === PROFILE_BANNER_PRESET_ID
+                              ? 'Seu banner'
+                              : (savedPresets.find((p) => p.id === settings.presetId)?.name ??
+                                settings.seedHex)}
                         </span>
                       )}
                   </div>
@@ -805,10 +1067,17 @@ export const AdaptiveStudioScreen: React.FC<{
           </button>
         </div>
 
+        {belowFoldReady && editorialPreview ? (
+        <>
         <ExpressiveSegmentedCard
           index={0}
           total={isMaterialYou ? 3 : 2}
-          style={{ padding: 'clamp(14px, 3.5vw, 20px) clamp(12px, 3vw, 20px)' }}
+          style={{
+            padding: 'clamp(14px, 3.5vw, 20px) clamp(12px, 3vw, 20px)',
+            animation: 'none',
+            contentVisibility: 'auto',
+            containIntrinsicSize: 'auto 240px',
+          }}
         >
           <div
             style={{
@@ -881,7 +1150,7 @@ export const AdaptiveStudioScreen: React.FC<{
               alignItems: 'stretch',
             }}
           >
-            {/* Fixed Default Editorial Preset */}
+            {/* Fixed Default Preset 1: Editorial */}
             <div
               style={{ minWidth: 0, display: 'flex' }}
               onClick={(e) =>
@@ -913,16 +1182,78 @@ export const AdaptiveStudioScreen: React.FC<{
               />
             </div>
 
+            {/* Fixed Default Preset 2: Profile Avatar (non-removable, locally generated & cached) */}
+            {(() => {
+              const entry = profileMediaThemes.avatar;
+              const prev = entry ? (effectiveIsDark ? entry.previewDark : entry.previewLight) : null;
+              return (
+                <div
+                  style={{
+                    minWidth: 0,
+                    display: 'flex',
+                    opacity: entry ? 1 : 0.55,
+                    cursor: entry ? 'pointer' : 'not-allowed',
+                  }}
+                  title={entry ? `Gerado da sua foto de perfil (${entry.seedHex})` : 'Adicione uma foto de perfil para gerar este tema'}
+                  onClick={(e) => {
+                    if (entry) void applyProfileMediaTheme(PROFILE_AVATAR_PRESET_ID, entry, e.currentTarget);
+                  }}
+                >
+                  <ApertureThemeSwatch
+                    fullWidth
+                    primary={prev?.primary ?? tokens.surfaceContainerHighest}
+                    secondary={prev?.secondary ?? tokens.outlineVariant}
+                    tertiary={prev?.tertiary ?? tokens.onSurfaceVariant}
+                    selected={!settings.useSystemDynamicColor && settings.presetId === PROFILE_AVATAR_PRESET_ID}
+                    label="Sua foto de perfil"
+                    sublabel={entry ? entry.seedHex : 'Sem foto'}
+                    onClick={() => {}}
+                  />
+                </div>
+              );
+            })()}
+
+            {/* Fixed Default Preset 3: Profile Banner (non-removable, locally generated & cached) */}
+            {(() => {
+              const entry = profileMediaThemes.banner;
+              const prev = entry ? (effectiveIsDark ? entry.previewDark : entry.previewLight) : null;
+              return (
+                <div
+                  style={{
+                    minWidth: 0,
+                    display: 'flex',
+                    opacity: entry ? 1 : 0.55,
+                    cursor: entry ? 'pointer' : 'not-allowed',
+                  }}
+                  title={entry ? `Gerado do seu banner (${entry.seedHex})` : 'Adicione um banner no perfil para gerar este tema'}
+                  onClick={(e) => {
+                    if (entry) void applyProfileMediaTheme(PROFILE_BANNER_PRESET_ID, entry, e.currentTarget);
+                  }}
+                >
+                  <ApertureThemeSwatch
+                    fullWidth
+                    primary={prev?.primary ?? tokens.surfaceContainerHighest}
+                    secondary={prev?.secondary ?? tokens.outlineVariant}
+                    tertiary={prev?.tertiary ?? tokens.onSurfaceVariant}
+                    selected={!settings.useSystemDynamicColor && settings.presetId === PROFILE_BANNER_PRESET_ID}
+                    label="Seu banner"
+                    sublabel={entry ? entry.seedHex : 'Sem banner'}
+                    onClick={() => {}}
+                  />
+                </div>
+              );
+            })()}
+
             {/* Up to 5 Saved User Presets */}
             {savedPresets.slice(0, 5).map((preset) => {
               const isSelected =
                 !settings.useSystemDynamicColor && settings.presetId === preset.id;
-              const prev = savedPresetPreviews[preset.id];
+              const prev = resolvePresetPreview(preset);
               return (
                 <div
                   key={preset.id}
                   style={{ minWidth: 0, display: 'flex' }}
-                  onClick={(e) => applySavedPreset(preset, e.currentTarget)}
+                  onClick={(e) => void applySavedPreset(preset, e.currentTarget)}
                 >
                   <ApertureThemeSwatch
                     fullWidth
@@ -954,7 +1285,16 @@ export const AdaptiveStudioScreen: React.FC<{
         </ExpressiveSegmentedCard>
 
         {/* Profile Photo Shape Selector (available in all design systems; defaults to circle) */}
-        <ExpressiveSegmentedCard index={1} total={isMaterialYou ? 3 : 2} style={{ padding: '18px 20px' }}>
+        <ExpressiveSegmentedCard
+          index={1}
+          total={isMaterialYou ? 3 : 2}
+          style={{
+            padding: '18px 20px',
+            animation: 'none',
+            contentVisibility: 'auto',
+            containIntrinsicSize: 'auto 130px',
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
             <span
               aria-hidden="true"
@@ -1000,7 +1340,16 @@ export const AdaptiveStudioScreen: React.FC<{
 
         {/* Icon Shape Selector (Only applicable in Material You Redesign mode) */}
         {isMaterialYou && (
-          <ExpressiveSegmentedCard index={2} total={3} style={{ padding: '18px 20px' }}>
+          <ExpressiveSegmentedCard
+            index={2}
+            total={3}
+            style={{
+              padding: '18px 20px',
+              animation: 'none',
+              contentVisibility: 'auto',
+              containIntrinsicSize: 'auto 150px',
+            }}
+          >
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
               <IconShapeContainer size={44} active>
                 <Shapes size={19} />
@@ -1030,12 +1379,22 @@ export const AdaptiveStudioScreen: React.FC<{
             />
           </ExpressiveSegmentedCard>
         )}
+        </>
+        ) : (
+          <div style={{ minHeight: isMaterialYou ? 520 : 370 }} aria-hidden="true" />
+        )}
         </div>
       </section>
       </FreezeThemeContext>
 
       {monetStudioOpen && (
-        <MonetStudioPage onClose={() => setMonetStudioOpen(false)} />
+        <MonetStudioPage
+          onExitStart={() => setMonetStudioExiting(true)}
+          onClose={() => {
+            setMonetStudioOpen(false);
+            setMonetStudioExiting(false);
+          }}
+        />
       )}
 
       {presetsModalOpen && (
@@ -1077,7 +1436,7 @@ export const AdaptiveStudioScreen: React.FC<{
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {savedPresets.map((preset) => {
-                    const prev = savedPresetPreviews[preset.id];
+                    const prev = resolvePresetPreview(preset);
                     const isSelected =
                       !settings.useSystemDynamicColor && settings.presetId === preset.id;
                     const isEditing = editingPresetId === preset.id;
@@ -1101,7 +1460,7 @@ export const AdaptiveStudioScreen: React.FC<{
                       >
                         <div
                           onClick={(e) => {
-                            if (!isEditing) applySavedPreset(preset, e.currentTarget);
+                            if (!isEditing) void applySavedPreset(preset, e.currentTarget);
                           }}
                           style={{
                             display: 'flex',

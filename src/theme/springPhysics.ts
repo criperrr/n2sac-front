@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { prefersReducedMotion } from './motion';
 
 export interface SpringSpec {
   stiffness: number;
@@ -51,6 +52,18 @@ export function useSpringValue(
     const stiffness = spec.stiffness;
     const damping = spec.dampingRatio * 2 * Math.sqrt(stiffness * mass);
     const precision = spec.precision ?? 0.005;
+
+    // Snap immediately without rAF when reduced motion or ViewTransition theme ripple is active.
+    const isThemeRipple =
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains('nsac-theme-ripple');
+    if (prefersReducedMotion() || isThemeRipple) {
+      cancelAnimationFrame(stateRef.current.rafId);
+      stateRef.current.position = target;
+      stateRef.current.velocity = 0;
+      setCurrent(target);
+      return;
+    }
 
     // Already settled at target (e.g. initial mount): skip scheduling a pointless rAF + setState.
     if (

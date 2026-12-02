@@ -25,6 +25,17 @@ export type BackLayerKind =
 
 export type BackSource = 'gesture' | 'button';
 
+interface SavedInlineStyles {
+  transform: string;
+  opacity: string;
+  transition: string;
+  willChange: string;
+  transformOrigin: string;
+  borderRadius?: string;
+  overflow?: string;
+  boxShadow?: string;
+}
+
 interface BackLayer {
   id: number;
   kind: BackLayerKind;
@@ -33,12 +44,17 @@ interface BackLayer {
   scrimRef?: RefObject<HTMLElement | null>;
   hooks: MutableRefObject<BackGestureHooks>;
   closing?: boolean;
+  settleTimer?: number;
+  savedSurface?: SavedInlineStyles;
+  savedScrim?: SavedInlineStyles;
 }
 
 /** Optional reactions to the preview itself (e.g. reveal what an overlay page covers). */
 export interface BackGestureHooks {
   onGestureStart?: () => void;
   onGestureCancel?: () => void;
+  /** Optional guard run before committing a back gesture/button; return `false` to cancel & settle. */
+  beforeCommit?: () => boolean;
 }
 
 interface NativeBackBridge {
@@ -95,15 +111,16 @@ let suppressTabBackUntil = 0;
 const LAYER_PRIORITY: Record<BackLayerKind, number> = {
   tab: 0,
   page: 1,
-  modal: 2,
-  inline: 3,
+  inline: 2,
+  modal: 3,
   blocking: 4,
 };
 
 /**
  * Picks the highest-priority active layer (LIFO within the same tier):
- * blocking > inline > modal > page > tab.
- * Guarantees an open menu/page/modal ALWAYS intercepts Back before any underlying tab layer.
+ * blocking > modal > inline > page > tab.
+ * Guarantees an open modal ALWAYS intercepts Back before any underlying inline state (e.g. chat
+ * reply/search), and an inline state closes before its host page or underlying tab layer.
  */
 const topLayer = (): BackLayer | undefined => {
   let best: BackLayer | undefined;
@@ -126,6 +143,61 @@ function previewTransform(eased: number, dir: number, yShift: number, minScale =
   return `translate3d(${(dir * xMax * eased).toFixed(2)}px, ${yShift.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
 }
 
+const isPageLike = (kind: BackLayerKind): boolean => kind === 'page' || kind === 'tab';
+
+function captureInlineStyles(el: HTMLElement, includeChrome: boolean): SavedInlineStyles {
+  const saved: SavedInlineStyles = {
+    transform: el.style.transform,
+    opacity: el.style.opacity,
+    transition: el.style.transition,
+    willChange: el.style.willChange,
+    transformOrigin: el.style.transformOrigin,
+  };
+  if (includeChrome) {
+    saved.borderRadius = el.style.borderRadius;
+    saved.overflow = el.style.overflow;
+    saved.boxShadow = el.style.boxShadow;
+  }
+  return saved;
+}
+
+function restoreInlineStyles(
+  el: HTMLElement | null | undefined,
+  saved: SavedInlineStyles | undefined,
+  includeChrome: boolean
+): void {
+  if (!el) return;
+  const apply = (prop: 'transform' | 'opacity' | 'transition' | 'willChange' | 'transformOrigin' | 'borderRadius' | 'overflow' | 'boxShadow', value: string | undefined) => {
+    if (value) {
+      el.style[prop] = value;
+    } else {
+      el.style.removeProperty(prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`));
+    }
+  };
+  apply('transform', saved?.transform);
+  apply('opacity', saved?.opacity);
+  apply('transition', saved?.transition);
+  apply('willChange', saved?.willChange);
+  apply('transformOrigin', saved?.transformOrigin);
+  if (includeChrome) {
+    apply('borderRadius', saved?.borderRadius);
+    apply('overflow', saved?.overflow);
+    apply('boxShadow', saved?.boxShadow);
+  }
+}
+
+function clearLayerStyles(layer: BackLayer): void {
+  if (layer.settleTimer !== undefined) {
+    window.clearTimeout(layer.settleTimer);
+    layer.settleTimer = undefined;
+  }
+  const chrome = isPageLike(layer.kind);
+  restoreInlineStyles(layer.surfaceRef?.current, layer.savedSurface, chrome);
+  restoreInlineStyles(layer.scrimRef?.current, layer.savedScrim, false);
+  layer.savedSurface = undefined;
+  layer.savedScrim = undefined;
+}
+
 function prepare(el: HTMLElement | null | undefined): void {
   if (!el) return;
   // CSS enter animations use `fill-mode: forwards`, which would override inline transforms.
@@ -135,13 +207,6 @@ function prepare(el: HTMLElement | null | undefined): void {
   el.style.transition = 'none';
   el.style.willChange = 'transform, opacity';
   el.style.transformOrigin = 'center center';
-}
-
-function clearStyles(el: HTMLElement | null | undefined): void {
-  if (!el) return;
-  for (const prop of ['transform', 'opacity', 'transition', 'willChange', 'borderRadius', 'overflow', 'boxShadow', 'transformOrigin']) {
-    el.style.removeProperty(prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`));
-  }
 }
 
 function applyPreview(state: GestureState): void {
@@ -170,19 +235,30 @@ function applyPreview(state: GestureState): void {
 function settle(layer: BackLayer): void {
   const surface = layer.surfaceRef?.current;
   const scrim = layer.scrimRef?.current;
-  for (const el of [surface, scrim]) {
-    if (!el) continue;
-    el.style.transition = `transform ${CANCEL_MS}ms ${SETTLE_EASING}, opacity ${CANCEL_MS}ms ${SETTLE_EASING}, border-radius ${CANCEL_MS}ms ${SETTLE_EASING}, box-shadow ${CANCEL_MS}ms ${SETTLE_EASING}`;
+  const chrome = isPageLike(layer.kind);
+
+  if (layer.settleTimer !== undefined) {
+    window.clearTimeout(layer.settleTimer);
+    layer.settleTimer = undefined;
   }
+
   if (surface) {
-    surface.style.transform = 'translate3d(0, 0, 0) scale(1)';
-    surface.style.borderRadius = '0px';
-    surface.style.boxShadow = '0 0 0 rgba(0,0,0,0)';
+    surface.style.transition = chrome
+      ? `transform ${CANCEL_MS}ms ${SETTLE_EASING}, opacity ${CANCEL_MS}ms ${SETTLE_EASING}, border-radius ${CANCEL_MS}ms ${SETTLE_EASING}, box-shadow ${CANCEL_MS}ms ${SETTLE_EASING}`
+      : `transform ${CANCEL_MS}ms ${SETTLE_EASING}, opacity ${CANCEL_MS}ms ${SETTLE_EASING}`;
+    surface.style.transform = layer.savedSurface?.transform || 'translate3d(0, 0, 0) scale(1)';
+    if (chrome) {
+      surface.style.borderRadius = layer.savedSurface?.borderRadius || '0px';
+      surface.style.boxShadow = layer.savedSurface?.boxShadow || '0 0 0 rgba(0,0,0,0)';
+    }
   }
-  if (scrim) scrim.style.opacity = '1';
-  window.setTimeout(() => {
-    clearStyles(surface);
-    clearStyles(scrim);
+  if (scrim) {
+    scrim.style.transition = `opacity ${CANCEL_MS}ms ${SETTLE_EASING}`;
+    scrim.style.opacity = layer.savedScrim?.opacity || '1';
+  }
+  layer.settleTimer = window.setTimeout(() => {
+    layer.settleTimer = undefined;
+    clearLayerStyles(layer);
   }, CANCEL_MS + 20);
 }
 
@@ -213,7 +289,7 @@ function commitWithAnimation(state: GestureState): void {
   window.setTimeout(() => {
     layer.onBack.current('gesture');
     // Tabs keep their surface element mounted until React swaps the page; reset it afterwards.
-    if (layer.kind === 'tab') window.requestAnimationFrame(() => clearStyles(surface));
+    if (layer.kind === 'tab') window.requestAnimationFrame(() => clearLayerStyles(layer));
   }, COMMIT_MS);
 }
 
@@ -228,9 +304,21 @@ function onNativeBack(event: Event): void {
         gesture = null;
         return;
       }
+      if (layer.settleTimer !== undefined) {
+        window.clearTimeout(layer.settleTimer);
+        layer.settleTimer = undefined;
+      }
+      const surface = layer.surfaceRef?.current;
+      const scrim = layer.scrimRef?.current;
+      if (surface && !layer.savedSurface) {
+        layer.savedSurface = captureInlineStyles(surface, isPageLike(layer.kind));
+      }
+      if (scrim && !layer.savedScrim) {
+        layer.savedScrim = captureInlineStyles(scrim, false);
+      }
       layer.hooks.current.onGestureStart?.();
-      prepare(layer.surfaceRef?.current);
-      prepare(layer.scrimRef?.current);
+      prepare(surface);
+      prepare(scrim);
       gesture = {
         layer,
         dir: detail.edge === 1 ? -1 : 1,
@@ -273,9 +361,18 @@ function onNativeBack(event: Event): void {
         if (active) settle(active.layer);
         return;
       }
+      if (layer.hooks.current.beforeCommit && layer.hooks.current.beforeCommit() === false) {
+        if (active && active.layer === layer && active.eased > 0) {
+          settle(active.layer);
+          active.layer.hooks.current.onGestureCancel?.();
+        } else if (active) {
+          clearLayerStyles(active.layer);
+        }
+        return;
+      }
       // No preview happened (3-button navigation, Android < 14): run the layer's normal close.
       if (!active || active.layer !== layer || active.eased <= 0) {
-        if (active) clearStyles(active.layer.surfaceRef?.current);
+        if (active) clearLayerStyles(active.layer);
         layer.closing = true;
         if (layer.kind !== 'tab') {
           suppressTabBackUntil = performance.now() + 340;
@@ -313,9 +410,9 @@ export function useBackLayer(
 ): void {
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
-  const { kind = 'inline', surfaceRef, scrimRef, onGestureStart, onGestureCancel } = options;
+  const { kind = 'inline', surfaceRef, scrimRef, onGestureStart, onGestureCancel, beforeCommit } = options;
   const hooksRef = useRef<BackGestureHooks>({});
-  hooksRef.current = { onGestureStart, onGestureCancel };
+  hooksRef.current = { onGestureStart, onGestureCancel, beforeCommit };
 
   useEffect(() => {
     if (!active) return;
@@ -323,6 +420,10 @@ export function useBackLayer(
     layers.push(layer);
     syncNativeEnabled();
     return () => {
+      if (layer.settleTimer !== undefined) {
+        window.clearTimeout(layer.settleTimer);
+        layer.settleTimer = undefined;
+      }
       const index = layers.indexOf(layer);
       if (index >= 0) layers.splice(index, 1);
       if (gesture?.layer === layer) gesture = null;

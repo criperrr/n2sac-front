@@ -53,6 +53,55 @@ export type CircularOrigin =
   | null
   | undefined;
 
+let instantSwapRaf1 = 0;
+let instantSwapRaf2 = 0;
+let instantSwapTimer = 0;
+
+/**
+ * Suppresses CSS transitions across the document for a single paint cycle
+ * (via `.nsac-instant-theme`) so `:root` M3 token swaps commit in 1 clean paint
+ * without triggering a storm of simultaneous per-element CSS transitions.
+ */
+export function withInstantThemeSwap(fn: () => void): void {
+  if (typeof document === 'undefined') {
+    fn();
+    return;
+  }
+  const root = document.documentElement;
+  if (instantSwapRaf1) cancelAnimationFrame(instantSwapRaf1);
+  if (instantSwapRaf2) cancelAnimationFrame(instantSwapRaf2);
+  if (instantSwapTimer) window.clearTimeout(instantSwapTimer);
+  instantSwapRaf1 = 0;
+  instantSwapRaf2 = 0;
+  instantSwapTimer = 0;
+
+  root.classList.add('nsac-instant-theme');
+  try {
+    fn();
+  } finally {
+    const clear = () => {
+      if (instantSwapRaf1) cancelAnimationFrame(instantSwapRaf1);
+      if (instantSwapRaf2) cancelAnimationFrame(instantSwapRaf2);
+      if (instantSwapTimer) window.clearTimeout(instantSwapTimer);
+      instantSwapRaf1 = 0;
+      instantSwapRaf2 = 0;
+      instantSwapTimer = 0;
+      root.classList.remove('nsac-instant-theme');
+    };
+    instantSwapRaf1 = requestAnimationFrame(() => {
+      instantSwapRaf1 = 0;
+      instantSwapRaf2 = requestAnimationFrame(() => {
+        instantSwapRaf2 = 0;
+        clear();
+      });
+    });
+    // Background-tab safety net if rAF is throttled.
+    instantSwapTimer = window.setTimeout(clear, 160);
+  }
+}
+
+const TOUCH_ABORT_SLOP_PX = 10;
+
 /**
  * Radial View Transition theme expansion (matching `/inicio`): expands the new theme
  * outward in a circle starting from the exact clicked button / pointer coordinates.
@@ -63,7 +112,7 @@ export function runCircularThemeTransition(
 ): void {
   const doc = document as DocumentWithViewTransition;
   if (!doc.startViewTransition || prefersReducedMotion()) {
-    update();
+    withInstantThemeSwap(update);
     return;
   }
 
@@ -93,11 +142,17 @@ export function runCircularThemeTransition(
   root.classList.add('nsac-theme-ripple');
 
   try {
-    const vt = doc.startViewTransition(() => flushSync(update));
+    const vt = doc.startViewTransition(() => {
+      withInstantThemeSwap(() => {
+        flushSync(update);
+      });
+    });
 
     // View Transitions paint a frozen raster snapshot over the viewport, which visually hides
     // live scroll movement until the transition ends. Immediately yield to real scrolling if
-    // the user scrolls/swipes mid-ripple so scrolling is never visually frozen.
+    // the user intentionally scrolls/swipes (>= 10px) mid-ripple, while ignoring 1px tap jitter.
+    let touchStartX: number | null = null;
+    let touchStartY: number | null = null;
     const yieldToScroll = () => {
       try {
         vt.skipTransition?.();
@@ -105,9 +160,29 @@ export function runCircularThemeTransition(
         // ignore if already finished
       }
     };
+    const onTouchStart = (e: TouchEvent) => {
+      const t = e.touches[0];
+      if (t) {
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+      }
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const t = e.touches[0];
+      if (!t) return;
+      if (touchStartX === null || touchStartY === null) {
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+        return;
+      }
+      if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) >= TOUCH_ABORT_SLOP_PX) {
+        yieldToScroll();
+      }
+    };
     window.addEventListener('scroll', yieldToScroll, { capture: true, passive: true, once: true });
     window.addEventListener('wheel', yieldToScroll, { passive: true, once: true });
-    window.addEventListener('touchmove', yieldToScroll, { passive: true, once: true });
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
 
     vt.ready
       .then(() => {
@@ -132,11 +207,12 @@ export function runCircularThemeTransition(
     vt.finished.finally(() => {
       window.removeEventListener('scroll', yieldToScroll, { capture: true });
       window.removeEventListener('wheel', yieldToScroll);
-      window.removeEventListener('touchmove', yieldToScroll);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
       root.classList.remove('nsac-theme-ripple');
     });
   } catch {
     root.classList.remove('nsac-theme-ripple');
-    update();
+    withInstantThemeSwap(update);
   }
 }
